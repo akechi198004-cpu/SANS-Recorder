@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SANS-Recorder</title>
+    <link rel="stylesheet" href="./sidepanel.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <div>
+          <h1>SANS-Recorder</h1>
+          <p id="statusText">等待连接当前标签页</p>
+        </div>
+      </header>
+
+      <section class="toolbar" aria-label="录制与回放控制">
+        <button id="recordBtn" type="button">开始录制</button>
+        <button id="assertBtn" type="button">断言模式</button>
+        <button id="playBtn" type="button">回放验证</button>
+        <button id="clearBtn" type="button">清空</button>
+      </section>
+
+      <section class="case-editor" aria-label="用例元数据">
+        <label>
+          用例名称
+          <input id="caseNameInput" type="text" value="Untitled SANS Case" />
+        </label>
+        <label>
+          用例描述
+          <textarea id="caseDescriptionInput" rows="2"></textarea>
+        </label>
+      </section>
+
+      <section class="steps-header">
+        <h2>步骤序列</h2>
+        <span id="stepCount">0</span>
+      </section>
+      <ol id="stepsList" class="steps-list"></ol>
+
+      <section class="io-panel" aria-label="JSON 输入输出">
+        <div class="io-actions">
+          <button id="exportBtn" type="button">导出 JSON</button>
+          <button id="importBtn" type="button">导入 JSON</button>
+        </div>
+        <textarea id="jsonBox" spellcheck="false" placeholder="导出的 SANS-JSON 会显示在这里，也可以粘贴 JSON 后导入。"></textarea>
+      </section>
+    </main>
+
+    <script src="./sidepanel.js"></script>
+  </body>
+</html>

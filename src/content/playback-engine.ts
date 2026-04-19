@@ -1,0 +1,336 @@
+import { validateSansScript } from "../shared/sans-schema";
+import type { SansAssertion, SansScript, SansStep, SelectorCandidate, WaitStrategy } from "../shared/sans-types";
+import { DebugOverlay } from "./debug-overlay";
+import {
+  dispatchClickSequence,
+  dispatchHoverSequence,
+  dispatchInputCommitEvents,
+  dispatchKeySequence,
+  setNativeInputValue,
+} from "./dom-events";
+import { NetworkMonitor } from "./network-monitor";
+import { SelectorEngine } from "./selector-engine";
+
+export type PlaybackProgress =
+  | { status: "started"; total: number }
+  | { status: "step:start"; step: SansStep; index: number; total: number }
+  | { status: "step:done"; step: SansStep; index: number; total: number }
+  | { status: "step:error"; step: SansStep; index: number; total: number; error: string }
+  | { status: "finished"; total: number };
+
+/**
+ * Playback Engine，负责把 SANS-JSON 步骤解释成当前页面上的真实动作。
+ *
+ * 分层边界：
+ * - 不关心 Side Panel 如何展示进度，只通过 onProgress 回调上报。
+ * - 不关心录制数据如何生成，只消费已经通过 Schema 校验的 SansScript。
+ * - 不执行截图，因为 Playback/Dry-Run 的目标是验证选择器与逻辑。
+ */
+export class PlaybackEngine {
+  private stopped = false;
+
+  constructor(
+    private readonly selectorEngine: SelectorEngine,
+    private readonly networkMonitor: NetworkMonitor,
+    private readonly debugOverlay: DebugOverlay,
+    private readonly onProgress: (progress: PlaybackProgress) => void,
+  ) {}
+
+  async run(script: SansScript): Promise<void> {
+    validateSansScript(script);
+    this.stopped = false;
+
+    const total = script.steps.length;
+    this.onProgress({ status: "started", total });
+
+    for (let index = 0; index < script.steps.length; index++) {
+      if (this.stopped) break;
+
+      const step = script.steps[index];
+      if (!step) continue;
+
+      this.onProgress({ status: "step:start", step, index, total });
+
+      try {
+        await this.executeStep(step, script);
+
+        if (step.assertion) {
+          await this.assert(step.assertion);
+        }
+
+        await this.wait(step.wait_strategy, script.config.default_timeout);
+        this.onProgress({ status: "step:done", step, index, total });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.onProgress({ status: "step:error", step, index, total, error: message });
+
+        if (step.options?.failure_policy !== "continue") {
+          throw error;
+        }
+      }
+    }
+
+    this.onProgress({ status: "finished", total });
+  }
+
+  stop(): void {
+    this.stopped = true;
+  }
+
+  private async executeStep(step: SansStep, script: SansScript): Promise<void> {
+    switch (step.action) {
+      case "navigate": {
+        const url = asString(step.params?.url);
+        if (!url) throw new Error(`${step.step_id}: navigate 缺少 params.url`);
+        window.location.assign(new URL(url, script.config.baseUrl).toString());
+        return;
+      }
+
+      case "refresh":
+        window.location.reload();
+        return;
+
+      case "back":
+        window.history.back();
+        return;
+
+      case "click": {
+        const element = await this.requiredElement(step);
+        await this.focusTarget(element);
+        dispatchClickSequence(element, {
+          button: step.params?.button === "right" ? "right" : "left",
+          clickCount: asNumber(step.params?.click_count) ?? 1,
+        });
+        return;
+      }
+
+      case "input": {
+        const element = await this.requiredElement<HTMLInputElement | HTMLTextAreaElement>(step);
+        if (!(element instanceof HTMLInputElement) && !(element instanceof HTMLTextAreaElement)) {
+          throw new Error(`${step.step_id}: input 目标不是输入元素`);
+        }
+
+        await this.focusTarget(element);
+        const value = asString(step.params?.value) ?? "";
+        const clearFirst = step.params?.clear_first !== false;
+        setNativeInputValue(element, clearFirst ? value : `${element.value}${value}`);
+        dispatchInputCommitEvents(element);
+        return;
+      }
+
+      case "select": {
+        const element = await this.requiredElement<HTMLSelectElement>(step);
+        if (!(element instanceof HTMLSelectElement)) {
+          throw new Error(`${step.step_id}: select 目标不是下拉框`);
+        }
+
+        await this.focusTarget(element);
+        const option = asString(step.params?.option);
+        const method = asString(step.params?.method) ?? "value";
+        const matched = Array.from(element.options).find((item) =>
+          method === "label" ? item.label === option || item.text === option : item.value === option,
+        );
+
+        if (!matched) throw new Error(`${step.step_id}: 下拉选项不存在 ${option ?? ""}`);
+
+        element.value = matched.value;
+        dispatchInputCommitEvents(element);
+        return;
+      }
+
+      case "hover": {
+        const element = await this.requiredElement(step);
+        await this.focusTarget(element);
+        dispatchHoverSequence(element);
+        return;
+      }
+
+      case "key_press": {
+        const key = asString(step.params?.key);
+        if (!key) throw new Error(`${step.step_id}: key_press 缺少 params.key`);
+
+        const target = step.selectors?.length
+          ? await this.requiredElement<HTMLElement>(step)
+          : (document.activeElement as HTMLElement | null) ?? document.body;
+
+        await this.focusTarget(target);
+        dispatchKeySequence(target, key);
+        return;
+      }
+
+      case "upload": {
+        const element = await this.requiredElement<HTMLInputElement>(step);
+        await this.focusTarget(element);
+
+        if (!(element instanceof HTMLInputElement) || element.type !== "file") {
+          throw new Error(`${step.step_id}: upload 目标不是 file input`);
+        }
+
+        // 浏览器安全策略禁止脚本设置本地文件路径，Dry-Run 只校验选择器。
+        return;
+      }
+
+      case "extract": {
+        const element = await this.requiredElement<HTMLElement>(step);
+        await this.focusTarget(element);
+
+        const attr = asString(step.params?.attr) ?? "innerText";
+        const variableName = asString(step.params?.variableName) ?? "";
+        const value = readElementValue(element, attr);
+
+        window.dispatchEvent(
+          new CustomEvent("sans:extract", {
+            detail: { step_id: step.step_id, variableName, value },
+          }),
+        );
+        return;
+      }
+
+      case "scroll_to": {
+        const element = await this.requiredElement(step);
+        await this.focusTarget(element);
+        return;
+      }
+
+      case "assert": {
+        if (!step.assertion) throw new Error(`${step.step_id}: assert 缺少 assertion`);
+        await this.assert(step.assertion);
+        return;
+      }
+
+      default:
+        throw new Error(`${step.step_id}: 不支持的 action ${step.action}`);
+    }
+  }
+
+  private async wait(strategy: WaitStrategy | undefined, defaultTimeout: number): Promise<void> {
+    const waitStrategy = strategy ?? { mode: "none" as const };
+    const timeout = waitStrategy.timeout ?? defaultTimeout;
+
+    switch (waitStrategy.mode) {
+      case "none":
+        return;
+
+      case "timeout":
+        await sleep(timeout);
+        return;
+
+      case "network_idle":
+        await this.networkMonitor.waitForIdle(timeout);
+        return;
+
+      case "element_visible":
+        await this.waitForVisible(waitStrategy.selectors ?? [], timeout);
+        return;
+
+      default:
+        throw new Error(`未知 wait_strategy.mode: ${waitStrategy.mode}`);
+    }
+  }
+
+  private async assert(assertion: SansAssertion): Promise<void> {
+    switch (assertion.type) {
+      case "url_match": {
+        const expected = assertion.expected ?? "";
+        if (!window.location.href.includes(expected)) {
+          throw new Error(`URL 断言失败，期望包含：${expected}`);
+        }
+        return;
+      }
+
+      case "element_visible": {
+        const element = this.selectorEngine.query(assertion.selectors ?? []);
+        if (!element || !isVisible(element)) throw new Error("元素可见性断言失败");
+        await this.debugOverlay.flash(element);
+        return;
+      }
+
+      case "text_contains": {
+        const element = this.selectorEngine.query(assertion.selectors ?? []);
+        if (!element) throw new Error("文本断言失败：元素不存在");
+
+        await this.debugOverlay.flash(element);
+        const expected = assertion.expected ?? "";
+        if (!element.textContent?.includes(expected)) {
+          throw new Error(`文本断言失败，期望包含：${expected}`);
+        }
+        return;
+      }
+
+      case "value_equals": {
+        const element = this.selectorEngine.query(assertion.selectors ?? []);
+        if (!element) throw new Error("值断言失败：元素不存在");
+
+        await this.debugOverlay.flash(element);
+        const actual = readElementValue(element, assertion.attr ?? "value");
+        if (actual !== assertion.expected) {
+          throw new Error(`值断言失败，期望 ${assertion.expected ?? ""}，实际 ${actual}`);
+        }
+        return;
+      }
+
+      default:
+        throw new Error(`未知断言类型：${assertion.type}`);
+    }
+  }
+
+  private async requiredElement<T extends Element = Element>(step: SansStep): Promise<T> {
+    const element = this.selectorEngine.query(step.selectors ?? []);
+    if (!element) throw new Error(`${step.step_id}: 未找到目标元素`);
+    return element as T;
+  }
+
+  private async focusTarget(element: Element): Promise<void> {
+    element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+    if (element instanceof HTMLElement) element.focus({ preventScroll: true });
+    await this.debugOverlay.flash(element);
+  }
+
+  private async waitForVisible(selectors: SelectorCandidate[], timeout: number): Promise<void> {
+    const startedAt = Date.now();
+
+    while (Date.now() - startedAt <= timeout) {
+      const element = this.selectorEngine.query(selectors);
+      if (element && isVisible(element)) {
+        await this.debugOverlay.flash(element);
+        return;
+      }
+
+      await sleep(100);
+    }
+
+    throw new Error("element_visible 等待超时");
+  }
+}
+
+function readElementValue(element: Element, attr: string): string {
+  if (attr === "innerText" && element instanceof HTMLElement) return element.innerText;
+  if (attr === "textContent") return element.textContent ?? "";
+  if (attr === "value" && "value" in element) return String((element as HTMLInputElement).value);
+  return element.getAttribute(attr) ?? "";
+}
+
+function isVisible(element: Element): boolean {
+  const rect = element.getBoundingClientRect();
+  const style = window.getComputedStyle(element);
+
+  return (
+    rect.width > 0 &&
+    rect.height > 0 &&
+    style.display !== "none" &&
+    style.visibility !== "hidden" &&
+    Number(style.opacity) !== 0
+  );
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" ? value : undefined;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
