@@ -21,6 +21,7 @@ export class SansRecorder {
   private inputDebounce = new WeakMap<Element, number>();
   private hoverDebounce = new WeakMap<Element, number>();
   private lastHoverRecordedAt = new WeakMap<Element, number>();
+  private pendingFlushTasks = new Map<number, () => void>();
   private disposed = false;
 
   constructor(
@@ -49,7 +50,17 @@ export class SansRecorder {
     document.removeEventListener("submit", this.onSubmit, true);
   }
 
+  private flushPendingTasks(): void {
+    const entries = Array.from(this.pendingFlushTasks.entries());
+    this.pendingFlushTasks.clear();
+    for (const [timerId, task] of entries) {
+      window.clearTimeout(timerId);
+      task();
+    }
+  }
+
   private readonly onClick = (event: MouseEvent): void => {
+    this.flushPendingTasks();
     const target = event.target;
     if (!(target instanceof Element)) return;
     if (isExtensionInjectedNode(target)) return;
@@ -106,9 +117,12 @@ export class SansRecorder {
     if (Date.now() - lastRecordedAt < 1_500) return;
 
     const existingTimer = this.hoverDebounce.get(hoverTarget);
-    if (existingTimer) window.clearTimeout(existingTimer);
+    if (existingTimer) {
+      window.clearTimeout(existingTimer);
+      this.pendingFlushTasks.delete(existingTimer);
+    }
 
-    const timer = window.setTimeout(() => {
+    const task = () => {
       if (!isPopupOpenForTrigger(hoverTarget)) return;
 
       const waitStrategy = createPopupOpenWaitStrategy(hoverTarget, { allowExpanded: true });
@@ -128,8 +142,14 @@ export class SansRecorder {
         }),
         0,
       );
+    };
+
+    const timer = window.setTimeout(() => {
+      this.pendingFlushTasks.delete(timer);
+      task();
     }, 250);
 
+    this.pendingFlushTasks.set(timer, task);
     this.hoverDebounce.set(hoverTarget, timer);
   }
 
@@ -141,9 +161,12 @@ export class SansRecorder {
     if (target instanceof HTMLInputElement && target.type === "file") return;
 
     const previous = this.inputDebounce.get(target);
-    if (previous) window.clearTimeout(previous);
+    if (previous) {
+      window.clearTimeout(previous);
+      this.pendingFlushTasks.delete(previous);
+    }
 
-    const timer = window.setTimeout(() => {
+    const task = () => {
       const value = isSensitivePasswordInput(target) ? "{{ENV_PWD}}" : target.value;
 
       this.recordAfterNetworkObservation(() => ({
@@ -156,8 +179,14 @@ export class SansRecorder {
         },
         options: { screenshot: false, failure_policy: "stop" },
       }));
+    };
+
+    const timer = window.setTimeout(() => {
+      this.pendingFlushTasks.delete(timer);
+      task();
     }, 300);
 
+    this.pendingFlushTasks.set(timer, task);
     this.inputDebounce.set(target, timer);
   };
 
@@ -165,6 +194,20 @@ export class SansRecorder {
     if (this.options.getMode() !== "recording") return;
 
     const target = event.target;
+
+    if (target instanceof HTMLInputElement && target.type === "file") {
+      this.recordAfterNetworkObservation(() => ({
+        step_id: createStepId("upload"),
+        action: "upload",
+        selectors: this.selectorEngine.createCandidates(target),
+        params: {
+          files: Array.from(target.files ?? []).map((f) => f.name),
+        },
+        options: { screenshot: false, failure_policy: "stop" },
+      }));
+      return;
+    }
+
     if (target instanceof HTMLSelectElement) {
       this.recordAfterNetworkObservation(() => ({
         step_id: createStepId("select"),
@@ -178,27 +221,19 @@ export class SansRecorder {
       }));
       return;
     }
-
-    if (target instanceof HTMLInputElement && (target.type === "checkbox" || target.type === "radio")) {
-      this.recordAfterNetworkObservation(() => ({
-        step_id: createStepId("click"),
-        action: "click",
-        selectors: this.selectorEngine.createCandidates(target),
-        params: {
-          button: "left",
-          click_count: 1,
-          checked: target.checked,
-        },
-        options: { screenshot: false, failure_policy: "stop" },
-      }));
-    }
   };
 
   private readonly onSubmit = (event: SubmitEvent): void => {
+    this.flushPendingTasks();
     if (this.options.getMode() !== "recording") return;
 
     const form = event.target;
     if (!(form instanceof HTMLFormElement)) return;
+
+    let targetElement: Element = form;
+    if (document.activeElement && form.contains(document.activeElement)) {
+      targetElement = document.activeElement;
+    }
 
     /*
      * SANS-JSON.md 的 Action Registry 没有 submit 动作。
@@ -208,7 +243,7 @@ export class SansRecorder {
     this.recordAfterNetworkObservation(() => ({
       step_id: createStepId("submit"),
       action: "key_press",
-      selectors: this.selectorEngine.createCandidates(form),
+      selectors: this.selectorEngine.createCandidates(targetElement),
       params: {
         key: "Enter",
         source_event: "submit",
@@ -256,7 +291,7 @@ export class SansRecorder {
 
       const networkChanged = after.lastActiveAt > before.lastActiveAt || after.pending > before.pending;
 
-      if (networkChanged) {
+      if (networkChanged && (!step.wait_strategy || step.wait_strategy.mode === "none")) {
         step.wait_strategy = createNetworkIdleWait();
       } else if (!step.wait_strategy) {
         step.wait_strategy = { mode: "none" };

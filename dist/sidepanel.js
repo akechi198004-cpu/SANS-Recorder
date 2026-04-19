@@ -175,16 +175,23 @@
     await refreshState();
   }
   function bindEvents() {
-    elements.recordBtn.addEventListener("click", async () => {
+    const withError = (fn) => async () => {
+      try {
+        await fn();
+      } catch (error) {
+        setStatus(error instanceof Error ? error.message : String(error));
+      }
+    };
+    elements.recordBtn.addEventListener("click", withError(async () => {
       const nextMode = currentState?.mode === "recording" ? "idle" : "recording";
       await sendCommand({ type: "SANS_SET_MODE", mode: nextMode });
       await refreshState();
-    });
-    elements.assertBtn.addEventListener("click", async () => {
+    }));
+    elements.assertBtn.addEventListener("click", withError(async () => {
       await sendCommand({ type: "SANS_SET_MODE", mode: "asserting" });
       await refreshState();
-    });
-    elements.playBtn.addEventListener("click", async () => {
+    }));
+    elements.playBtn.addEventListener("click", withError(async () => {
       await saveMetadataToJsonState();
       const script = currentState?.script;
       await sendCommand({
@@ -192,24 +199,24 @@
         ...script ? { script } : {},
         env: collectPlaybackEnv()
       });
-    });
-    elements.clearBtn.addEventListener("click", async () => {
+    }));
+    elements.clearBtn.addEventListener("click", withError(async () => {
       if (!window.confirm("\u786E\u5B9A\u6E05\u7A7A\u5F53\u524D\u6807\u7B7E\u9875\u5DF2\u5F55\u5236\u6B65\u9AA4\uFF1F")) return;
       await sendCommand({ type: "SANS_CLEAR" });
       await refreshState();
-    });
-    elements.exportBtn.addEventListener("click", async () => {
+    }));
+    elements.exportBtn.addEventListener("click", withError(async () => {
       await saveMetadataToJsonState();
       if (!currentState) return;
       elements.jsonBox.value = stringifySansJson(currentState.script);
       setStatus("JSON \u5DF2\u5BFC\u51FA\u5E76\u901A\u8FC7 SANS Schema \u6821\u9A8C");
-    });
-    elements.importBtn.addEventListener("click", async () => {
+    }));
+    elements.importBtn.addEventListener("click", withError(async () => {
       const script = parseSansJson(elements.jsonBox.value);
       await sendCommand({ type: "SANS_IMPORT", script });
       await refreshState();
       setStatus("JSON \u5DF2\u5BFC\u5165\u5E76\u901A\u8FC7 SANS Schema \u6821\u9A8C");
-    });
+    }));
     elements.caseNameInput.addEventListener("change", () => {
       void saveMetadataToJsonState();
     });

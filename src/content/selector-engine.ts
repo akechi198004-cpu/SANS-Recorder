@@ -135,7 +135,16 @@ export class SelectorEngine {
       parts.unshift(part);
 
       const cursorId = cursor.getAttribute("id");
-      if ((cursorId && !isProbablyDynamicId(cursorId)) || cursor.getAttribute("data-testid")) break;
+      if (cursorId && !isProbablyDynamicId(cursorId)) {
+        parts[0] = `#${CSS.escape(cursorId)}`;
+        break;
+      }
+      const testId = cursor.getAttribute("data-testid");
+      if (testId) {
+        parts[0] = `[data-testid="${CSS.escape(testId)}"]`;
+        break;
+      }
+
       cursor = cursor.parentElement;
     }
 

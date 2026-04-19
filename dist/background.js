@@ -28,6 +28,11 @@ async function forwardToActiveTab(command) {
   } catch (error) {
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
+      files: ["network-probe.js"],
+      world: "MAIN"
+    });
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
       files: ["content.js"]
     });
     const response = await chrome.tabs.sendMessage(tab.id, command);
