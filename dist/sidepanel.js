@@ -151,6 +151,8 @@
     importBtn: byId("importBtn", HTMLButtonElement),
     caseNameInput: byId("caseNameInput", HTMLInputElement),
     caseDescriptionInput: byId("caseDescriptionInput", HTMLTextAreaElement),
+    envPwdInput: byId("envPwdInput", HTMLInputElement),
+    defaultWaitInput: byId("defaultWaitInput", HTMLInputElement),
     stepsList: byId("stepsList", HTMLOListElement),
     stepCount: byId("stepCount", HTMLElement),
     jsonBox: byId("jsonBox", HTMLTextAreaElement)
@@ -158,6 +160,8 @@
   var currentState = null;
   void init();
   async function init() {
+    elements.envPwdInput.value = localStorage.getItem("SANS_ENV_PWD") ?? "";
+    elements.defaultWaitInput.value = localStorage.getItem("SANS_DEFAULT_STEP_WAIT_MS") ?? "500";
     bindEvents();
     chrome.runtime.onMessage.addListener((message) => {
       if (message.type === "SANS_STATE" || message.type === "SANS_STEP_RECORDED") {
@@ -183,7 +187,11 @@
     elements.playBtn.addEventListener("click", async () => {
       await saveMetadataToJsonState();
       const script = currentState?.script;
-      await sendCommand({ type: "SANS_PLAYBACK", ...script ? { script } : {} });
+      await sendCommand({
+        type: "SANS_PLAYBACK",
+        ...script ? { script } : {},
+        env: collectPlaybackEnv()
+      });
     });
     elements.clearBtn.addEventListener("click", async () => {
       if (!window.confirm("\u786E\u5B9A\u6E05\u7A7A\u5F53\u524D\u6807\u7B7E\u9875\u5DF2\u5F55\u5236\u6B65\u9AA4\uFF1F")) return;
@@ -207,6 +215,12 @@
     });
     elements.caseDescriptionInput.addEventListener("change", () => {
       void saveMetadataToJsonState();
+    });
+    elements.envPwdInput.addEventListener("input", () => {
+      localStorage.setItem("SANS_ENV_PWD", elements.envPwdInput.value);
+    });
+    elements.defaultWaitInput.addEventListener("input", () => {
+      localStorage.setItem("SANS_DEFAULT_STEP_WAIT_MS", normalizeWaitInput(elements.defaultWaitInput.value));
     });
   }
   async function refreshState() {
@@ -272,21 +286,70 @@
       });
       await refreshState();
     });
-    actions.append(screenshotButton);
+    const waitEditor = document.createElement("label");
+    waitEditor.className = "step-wait";
+    waitEditor.textContent = "\u7B49\u5F85";
+    const waitInput = document.createElement("input");
+    waitInput.type = "number";
+    waitInput.min = "0";
+    waitInput.step = "100";
+    waitInput.placeholder = "\u9ED8\u8BA4";
+    waitInput.value = step.wait_strategy?.mode === "timeout" ? String(step.wait_strategy.timeout ?? 0) : "";
+    waitInput.title = "\u7559\u7A7A\u4F7F\u7528\u9ED8\u8BA4\u6B65\u9AA4\u95F4\u7B49\u5F85\uFF1B0 \u8868\u793A\u4E0D\u7B49\u5F85\uFF1B\u5927\u4E8E 0 \u4F1A\u5199\u5165\u8BE5\u6B65\u9AA4 wait_strategy.timeout\u3002";
+    waitInput.addEventListener("change", async () => {
+      await sendCommand({
+        type: "SANS_SET_STEP_WAIT",
+        stepId: step.step_id,
+        waitMs: parseStepWaitInput(waitInput.value)
+      });
+      await refreshState();
+    });
+    waitEditor.append(waitInput);
+    actions.append(screenshotButton, waitEditor);
     item.append(title, meta, actions);
     return item;
   }
   function createStepSummary(step) {
     const selector = step.selectors?.[0];
-    const wait = step.wait_strategy?.mode ?? "none";
+    const wait = formatWaitStrategy(step);
     const screenshot = step.options?.screenshot ? "\uFF0C\u622A\u56FE\uFF1Atrue" : "";
     const assertion = step.assertion ? `\uFF0C\u65AD\u8A00\uFF1A${step.assertion.type}` : "";
     return `\u9009\u62E9\u5668\uFF1A${selector ? `${selector.type}=${selector.value}` : "\u65E0"}\uFF0C\u7B49\u5F85\uFF1A${wait}${screenshot}${assertion}`;
+  }
+  function formatWaitStrategy(step) {
+    if (!step.wait_strategy) return "\u9ED8\u8BA4";
+    if (step.wait_strategy.mode === "timeout") {
+      return `timeout ${step.wait_strategy.timeout ?? 0}ms`;
+    }
+    if (step.wait_strategy.mode === "network_idle") {
+      return `network_idle ${step.wait_strategy.timeout ?? "\u9ED8\u8BA4"}ms`;
+    }
+    if (step.wait_strategy.mode === "element_visible") {
+      return `element_visible ${step.wait_strategy.timeout ?? "\u9ED8\u8BA4"}ms`;
+    }
+    return "none";
   }
   function renderPlaybackStatus(message) {
     if (message.status === "step:error") {
       setStatus(`\u6B65\u9AA4 ${message.stepId ?? ""} \u5931\u8D25\uFF1A${message.error ?? ""}`);
     }
+  }
+  function collectPlaybackEnv() {
+    return {
+      ENV_PWD: elements.envPwdInput.value,
+      SANS_DEFAULT_STEP_WAIT_MS: normalizeWaitInput(elements.defaultWaitInput.value)
+    };
+  }
+  function parseStepWaitInput(value) {
+    if (value.trim() === "") return null;
+    const waitMs = Number.parseInt(value, 10);
+    if (!Number.isFinite(waitMs) || waitMs < 0) return null;
+    return waitMs;
+  }
+  function normalizeWaitInput(value) {
+    const waitMs = Number.parseInt(value, 10);
+    if (!Number.isFinite(waitMs) || waitMs < 0) return "0";
+    return String(waitMs);
   }
   async function saveMetadataToJsonState() {
     if (!currentState) return;

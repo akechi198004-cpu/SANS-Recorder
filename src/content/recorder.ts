@@ -19,6 +19,8 @@ type RecorderOptions = {
  */
 export class SansRecorder {
   private inputDebounce = new WeakMap<Element, number>();
+  private hoverDebounce = new WeakMap<Element, number>();
+  private lastHoverRecordedAt = new WeakMap<Element, number>();
   private disposed = false;
 
   constructor(
@@ -29,6 +31,8 @@ export class SansRecorder {
 
   install(): void {
     document.addEventListener("click", this.onClick, true);
+    document.addEventListener("pointerover", this.onPointerOver, true);
+    document.addEventListener("mouseover", this.onMouseOver, true);
     document.addEventListener("input", this.onInput, true);
     document.addEventListener("change", this.onChange, true);
     document.addEventListener("submit", this.onSubmit, true);
@@ -38,6 +42,8 @@ export class SansRecorder {
     if (this.disposed) return;
     this.disposed = true;
     document.removeEventListener("click", this.onClick, true);
+    document.removeEventListener("pointerover", this.onPointerOver, true);
+    document.removeEventListener("mouseover", this.onMouseOver, true);
     document.removeEventListener("input", this.onInput, true);
     document.removeEventListener("change", this.onChange, true);
     document.removeEventListener("submit", this.onSubmit, true);
@@ -47,6 +53,7 @@ export class SansRecorder {
     const target = event.target;
     if (!(target instanceof Element)) return;
     if (isExtensionInjectedNode(target)) return;
+    const clickTarget = normalizeClickTarget(target);
 
     const mode = this.options.getMode();
     if (mode === "asserting") {
@@ -58,17 +65,73 @@ export class SansRecorder {
 
     if (mode !== "recording") return;
 
+    const waitStrategy = createPopupOpenWaitStrategy(clickTarget);
+
     this.recordAfterNetworkObservation(() => ({
       step_id: createStepId("click"),
       action: "click",
-      selectors: this.selectorEngine.createCandidates(target),
+      selectors: this.selectorEngine.createCandidates(clickTarget),
       params: {
         button: event.button === 2 ? "right" : "left",
         click_count: event.detail || 1,
+        ...createClickTargetHints(clickTarget),
       },
+      ...(waitStrategy ? { wait_strategy: waitStrategy } : {}),
       options: { screenshot: false, failure_policy: "stop" },
     }));
   };
+
+  private readonly onPointerOver = (event: PointerEvent): void => {
+    this.recordHoverIntent(event, "pointerover");
+  };
+
+  private readonly onMouseOver = (event: MouseEvent): void => {
+    this.recordHoverIntent(event, "mouseover");
+  };
+
+  private recordHoverIntent(event: MouseEvent, sourceEvent: "pointerover" | "mouseover"): void {
+    if (this.options.getMode() !== "recording") return;
+
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (isExtensionInjectedNode(target)) return;
+
+    const hoverTarget = normalizeClickTarget(target);
+    if (!isPopupTrigger(hoverTarget)) return;
+
+    const relatedTarget = event.relatedTarget;
+    if (relatedTarget instanceof Node && hoverTarget.contains(relatedTarget)) return;
+
+    const lastRecordedAt = this.lastHoverRecordedAt.get(hoverTarget) ?? 0;
+    if (Date.now() - lastRecordedAt < 1_500) return;
+
+    const existingTimer = this.hoverDebounce.get(hoverTarget);
+    if (existingTimer) window.clearTimeout(existingTimer);
+
+    const timer = window.setTimeout(() => {
+      if (!isPopupOpenForTrigger(hoverTarget)) return;
+
+      const waitStrategy = createPopupOpenWaitStrategy(hoverTarget, { allowExpanded: true });
+      this.lastHoverRecordedAt.set(hoverTarget, Date.now());
+
+      this.recordAfterNetworkObservation(
+        () => ({
+          step_id: createStepId("hover"),
+          action: "hover",
+          selectors: this.selectorEngine.createCandidates(hoverTarget),
+          params: {
+            source_event: sourceEvent,
+            ...createClickTargetHints(hoverTarget),
+          },
+          ...(waitStrategy ? { wait_strategy: waitStrategy } : {}),
+          options: { screenshot: false, failure_policy: "stop" },
+        }),
+        0,
+      );
+    }, 250);
+
+    this.hoverDebounce.set(hoverTarget, timer);
+  }
 
   private readonly onInput = (event: Event): void => {
     if (this.options.getMode() !== "recording") return;
@@ -195,7 +258,7 @@ export class SansRecorder {
 
       if (networkChanged) {
         step.wait_strategy = createNetworkIdleWait();
-      } else {
+      } else if (!step.wait_strategy) {
         step.wait_strategy = { mode: "none" };
       }
 
@@ -215,6 +278,148 @@ function createNetworkIdleWait(): WaitStrategy {
     mode: "network_idle",
     timeout: 5_000,
   };
+}
+
+const CLICK_TARGET_SELECTOR = [
+  "button",
+  "[role='button']",
+  "[role='menuitem']",
+  "[role='option']",
+  "[role='tab']",
+  "[aria-haspopup]",
+  "a[href]",
+  "input",
+  "select",
+  "textarea",
+  "summary",
+  "[onclick]",
+  "[tabindex]:not([tabindex='-1'])",
+].join(",");
+
+function normalizeClickTarget(element: Element): Element {
+  return element.closest(CLICK_TARGET_SELECTOR) ?? element;
+}
+
+function createClickTargetHints(element: Element): Record<string, string> {
+  const hints: Record<string, string> = {};
+  const ariaLabel = normalizedAttribute(element, "aria-label");
+  const role = normalizedAttribute(element, "role");
+  const text = normalizeText(element.textContent);
+
+  if (ariaLabel) hints.aria_label = ariaLabel;
+  if (role) hints.role = role;
+  if (text && text.length <= 80) hints.text = text;
+
+  return hints;
+}
+
+function isPopupTrigger(element: Element): boolean {
+  const hasPopup = element.getAttribute("aria-haspopup");
+  return Boolean(hasPopup && hasPopup !== "false");
+}
+
+function isPopupOpenForTrigger(element: Element): boolean {
+  if (element.getAttribute("aria-expanded") === "true") return true;
+
+  const controlledId = element.getAttribute("aria-controls");
+  if (controlledId) {
+    const controlled = document.getElementById(controlledId);
+    if (controlled && isVisible(controlled)) return true;
+  }
+
+  const hasPopup = element.getAttribute("aria-haspopup");
+  if (!hasPopup || hasPopup === "false") return false;
+
+  return createPopupVisibilitySelectors(element, hasPopup).some((selector) => {
+    if (selector.type === "id") {
+      const byId = document.getElementById(selector.value);
+      return Boolean(byId && isVisible(byId));
+    }
+
+    if (selector.type !== "css") return false;
+
+    try {
+      return Array.from(document.querySelectorAll(selector.value)).some(isVisible);
+    } catch {
+      return false;
+    }
+  });
+}
+
+function createPopupOpenWaitStrategy(
+  element: Element,
+  options: { allowExpanded?: boolean } = {},
+): WaitStrategy | undefined {
+  const hasPopup = element.getAttribute("aria-haspopup");
+  if (!hasPopup || hasPopup === "false") return undefined;
+  if (!options.allowExpanded && element.getAttribute("aria-expanded") === "true") return undefined;
+
+  const selectors = createPopupVisibilitySelectors(element, hasPopup);
+  if (!selectors.length) return undefined;
+
+  return {
+    mode: "element_visible",
+    timeout: 3_000,
+    selectors,
+  };
+}
+
+function createPopupVisibilitySelectors(element: Element, hasPopup: string): NonNullable<WaitStrategy["selectors"]> {
+  const selectors: NonNullable<WaitStrategy["selectors"]> = [];
+  const controlledId = element.getAttribute("aria-controls");
+  const normalizedPopupType = hasPopup.toLowerCase();
+
+  if (controlledId && !isProbablyDynamicId(controlledId)) {
+    selectors.push({ type: "id", value: controlledId });
+  }
+
+  if (normalizedPopupType === "listbox") {
+    selectors.push({ type: "css", value: "[role='listbox']:not([hidden])" });
+  } else if (normalizedPopupType === "dialog") {
+    selectors.push({ type: "css", value: "[role='dialog']:not([hidden])" });
+  } else {
+    selectors.push({ type: "css", value: "[role='menu']:not([hidden])" });
+    selectors.push({ type: "css", value: "[role='listbox']:not([hidden])" });
+  }
+
+  selectors.push({ type: "css", value: ".el-popper:not([aria-hidden='true'])" });
+  selectors.push({ type: "css", value: ".el-dropdown__popper:not([aria-hidden='true'])" });
+  selectors.push({ type: "css", value: ".el-select__popper:not([aria-hidden='true'])" });
+
+  return selectors;
+}
+
+function isProbablyDynamicId(id: string): boolean {
+  return /^(el-id|radix-|headlessui-|react-aria|mui-|:r)[-_:\d]/i.test(id);
+}
+
+function normalizedAttribute(element: Element, name: string): string | undefined {
+  return normalizeText(element.getAttribute(name));
+}
+
+function normalizeText(value: string | null): string | undefined {
+  const normalized = value?.replace(/\s+/g, " ").trim();
+  return normalized || undefined;
+}
+
+function isVisible(element: Element): boolean {
+  if (element.closest("[hidden], [aria-hidden='true'], [inert]")) return false;
+
+  const rect = element.getBoundingClientRect();
+  const style = window.getComputedStyle(element);
+
+  return (
+    rect.width > 0 &&
+    rect.height > 0 &&
+    rect.bottom > 0 &&
+    rect.right > 0 &&
+    rect.top < window.innerHeight &&
+    rect.left < window.innerWidth &&
+    style.display !== "none" &&
+    style.visibility !== "hidden" &&
+    Number(style.opacity) !== 0 &&
+    style.pointerEvents !== "none"
+  );
 }
 
 function isExtensionInjectedNode(element: Element): boolean {

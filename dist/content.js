@@ -221,56 +221,6 @@
         this.pendingCount = Math.max(0, Number(detail?.pending ?? 0));
         this.lastActiveAt = Date.now();
       });
-      const script = document.createElement("script");
-      script.textContent = `
-      (() => {
-        if (window.__SANS_NETWORK_PROBE_INSTALLED__) return;
-        window.__SANS_NETWORK_PROBE_INSTALLED__ = true;
-
-        let pending = 0;
-        const publish = () => {
-          window.dispatchEvent(new CustomEvent("sans:network-count", { detail: { pending } }));
-        };
-        const inc = () => {
-          pending += 1;
-          publish();
-        };
-        const dec = () => {
-          pending = Math.max(0, pending - 1);
-          publish();
-        };
-
-        const rawFetch = window.fetch;
-        if (typeof rawFetch === "function") {
-          window.fetch = async (...args) => {
-            inc();
-            try {
-              return await rawFetch.apply(window, args);
-            } finally {
-              dec();
-            }
-          };
-        }
-
-        const rawOpen = XMLHttpRequest.prototype.open;
-        const rawSend = XMLHttpRequest.prototype.send;
-
-        XMLHttpRequest.prototype.open = function (...args) {
-          this.__SANS_TRACKED__ = false;
-          return rawOpen.apply(this, args);
-        };
-
-        XMLHttpRequest.prototype.send = function (...args) {
-          if (!this.__SANS_TRACKED__) {
-            this.__SANS_TRACKED__ = true;
-            inc();
-            this.addEventListener("loadend", dec, { once: true });
-          }
-          return rawSend.apply(this, args);
-        };
-      })();
-    `;
-      appendScriptWhenReady(script);
     }
     snapshot() {
       return {
@@ -293,22 +243,6 @@
       throw new Error("network_idle \u7B49\u5F85\u8D85\u65F6");
     }
   };
-  function appendScriptWhenReady(script) {
-    const target = document.documentElement || document.head || document.body;
-    if (target) {
-      target.appendChild(script);
-      script.remove();
-      return;
-    }
-    document.addEventListener(
-      "DOMContentLoaded",
-      () => {
-        (document.documentElement || document.head || document.body)?.appendChild(script);
-        script.remove();
-      },
-      { once: true }
-    );
-  }
   function sleep2(ms) {
     return new Promise((resolve) => window.setTimeout(resolve, ms));
   }
@@ -373,9 +307,10 @@
       this.onProgress = onProgress;
     }
     stopped = false;
-    async run(script) {
+    async run(script, env = {}) {
       validateSansScript(script);
       this.stopped = false;
+      const defaultStepWaitMs = parseNonNegativeInteger(env.SANS_DEFAULT_STEP_WAIT_MS);
       const total = script.steps.length;
       this.onProgress({ status: "started", total });
       for (let index = 0; index < script.steps.length; index++) {
@@ -384,11 +319,11 @@
         if (!step) continue;
         this.onProgress({ status: "step:start", step, index, total });
         try {
-          await this.executeStep(step, script);
+          await this.executeStep(step, script, env);
           if (step.assertion) {
             await this.assert(step.assertion);
           }
-          await this.wait(step.wait_strategy, script.config.default_timeout);
+          await this.wait(step.wait_strategy, script.config.default_timeout, defaultStepWaitMs);
           this.onProgress({ status: "step:done", step, index, total });
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -403,7 +338,7 @@
     stop() {
       this.stopped = true;
     }
-    async executeStep(step, script) {
+    async executeStep(step, script, env) {
       switch (step.action) {
         case "navigate": {
           const url = asString(step.params?.url);
@@ -418,28 +353,31 @@
           window.history.back();
           return;
         case "click": {
-          const element = await this.requiredElement(step);
+          const element = await this.requiredElement(step, createPointerQueryOptions(step));
           await this.focusTarget(element);
           dispatchClickSequence(element, {
             button: step.params?.button === "right" ? "right" : "left",
             clickCount: asNumber(step.params?.click_count) ?? 1
           });
+          this.updatePopupWaitTarget(step, element);
           return;
         }
         case "input": {
-          const element = await this.requiredElement(step);
+          const element = await this.requiredElement(step, {
+            preferVisible: true
+          });
           if (!(element instanceof HTMLInputElement) && !(element instanceof HTMLTextAreaElement)) {
             throw new Error(`${step.step_id}: input \u76EE\u6807\u4E0D\u662F\u8F93\u5165\u5143\u7D20`);
           }
           await this.focusTarget(element);
-          const value = asString(step.params?.value) ?? "";
+          const value = resolveEnvPlaceholders(asString(step.params?.value) ?? "", env);
           const clearFirst = step.params?.clear_first !== false;
           setNativeInputValue(element, clearFirst ? value : `${element.value}${value}`);
           dispatchInputCommitEvents(element);
           return;
         }
         case "select": {
-          const element = await this.requiredElement(step);
+          const element = await this.requiredElement(step, { preferVisible: true });
           if (!(element instanceof HTMLSelectElement)) {
             throw new Error(`${step.step_id}: select \u76EE\u6807\u4E0D\u662F\u4E0B\u62C9\u6846`);
           }
@@ -455,21 +393,22 @@
           return;
         }
         case "hover": {
-          const element = await this.requiredElement(step);
+          const element = await this.requiredElement(step, createPointerQueryOptions(step));
           await this.focusTarget(element);
           dispatchHoverSequence(element);
+          this.updatePopupWaitTarget(step, element);
           return;
         }
         case "key_press": {
           const key = asString(step.params?.key);
           if (!key) throw new Error(`${step.step_id}: key_press \u7F3A\u5C11 params.key`);
-          const target = step.selectors?.length ? await this.requiredElement(step) : document.activeElement ?? document.body;
+          const target = step.selectors?.length ? await this.requiredElement(step, { preferVisible: true }) : document.activeElement ?? document.body;
           await this.focusTarget(target);
           dispatchKeySequence(target, key);
           return;
         }
         case "upload": {
-          const element = await this.requiredElement(step);
+          const element = await this.requiredElement(step, { preferVisible: true });
           await this.focusTarget(element);
           if (!(element instanceof HTMLInputElement) || element.type !== "file") {
             throw new Error(`${step.step_id}: upload \u76EE\u6807\u4E0D\u662F file input`);
@@ -503,11 +442,14 @@
           throw new Error(`${step.step_id}: \u4E0D\u652F\u6301\u7684 action ${step.action}`);
       }
     }
-    async wait(strategy, defaultTimeout) {
+    async wait(strategy, defaultTimeout, defaultStepWaitMs) {
       const waitStrategy = strategy ?? { mode: "none" };
       const timeout = waitStrategy.timeout ?? defaultTimeout;
       switch (waitStrategy.mode) {
         case "none":
+          if (defaultStepWaitMs > 0) {
+            await sleep3(defaultStepWaitMs);
+          }
           return;
         case "timeout":
           await sleep3(timeout);
@@ -561,8 +503,8 @@
           throw new Error(`\u672A\u77E5\u65AD\u8A00\u7C7B\u578B\uFF1A${assertion.type}`);
       }
     }
-    async requiredElement(step) {
-      const element = this.selectorEngine.query(step.selectors ?? []);
+    async requiredElement(step, options = {}) {
+      const element = this.findBestElement(step.selectors ?? [], options);
       if (!element) throw new Error(`${step.step_id}: \u672A\u627E\u5230\u76EE\u6807\u5143\u7D20`);
       return element;
     }
@@ -574,7 +516,7 @@
     async waitForVisible(selectors, timeout) {
       const startedAt = Date.now();
       while (Date.now() - startedAt <= timeout) {
-        const element = this.selectorEngine.query(selectors);
+        const element = this.findBestElement(selectors, { preferVisible: true, requireVisible: true });
         if (element && isVisible(element)) {
           await this.debugOverlay.flash(element);
           return;
@@ -583,7 +525,53 @@
       }
       throw new Error("element_visible \u7B49\u5F85\u8D85\u65F6");
     }
+    findBestElement(selectors, options) {
+      const fallback = options.requireVisible ? null : this.selectorEngine.query(selectors);
+      const hintedVisible = this.queryMatchingElement(selectors, { ...options, requireVisible: true });
+      if (hintedVisible) return hintedVisible;
+      if (options.preferVisible) {
+        const visible = this.queryMatchingElement(selectors, { requireVisible: true });
+        if (visible) return visible;
+      }
+      return fallback;
+    }
+    queryMatchingElement(selectors, options) {
+      for (const selector of selectors) {
+        const css = this.selectorEngine.toCssSelector(selector);
+        if (!css) continue;
+        try {
+          for (const element of document.querySelectorAll(css)) {
+            if (options.requireVisible && !isVisible(element)) continue;
+            if (!matchesHints(element, options)) continue;
+            return element;
+          }
+        } catch {
+        }
+      }
+      return null;
+    }
+    updatePopupWaitTarget(step, element) {
+      if (step.wait_strategy?.mode !== "element_visible") return;
+      const hasPopup = element.getAttribute("aria-haspopup");
+      const controlledId = element.getAttribute("aria-controls");
+      if (!hasPopup || hasPopup === "false" || !controlledId) return;
+      const currentControlledSelector = { type: "id", value: controlledId };
+      const remainingSelectors = (step.wait_strategy.selectors ?? []).filter((selector) => {
+        return selector.type !== "id" && selector.value !== `#${CSS.escape(controlledId)}`;
+      });
+      step.wait_strategy.selectors = [currentControlledSelector, ...remainingSelectors];
+    }
   };
+  function createPointerQueryOptions(step) {
+    const options = { preferVisible: true };
+    const text = asString(step.params?.text);
+    const ariaLabel = asString(step.params?.aria_label);
+    const role = asString(step.params?.role);
+    if (text) options.text = text;
+    if (ariaLabel) options.ariaLabel = ariaLabel;
+    if (role) options.role = role;
+    return options;
+  }
   function readElementValue(element, attr) {
     if (attr === "innerText" && element instanceof HTMLElement) return element.innerText;
     if (attr === "textContent") return element.textContent ?? "";
@@ -591,15 +579,43 @@
     return element.getAttribute(attr) ?? "";
   }
   function isVisible(element) {
+    if (element.closest("[hidden], [aria-hidden='true'], [inert]")) return false;
     const rect = element.getBoundingClientRect();
     const style = window.getComputedStyle(element);
-    return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0;
+    return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0 && style.pointerEvents !== "none";
+  }
+  function matchesHints(element, options) {
+    if (options.role && element.getAttribute("role") !== options.role) return false;
+    if (options.ariaLabel) {
+      const ariaLabel = normalizeText(element.getAttribute("aria-label"));
+      if (ariaLabel !== options.ariaLabel) return false;
+    }
+    if (options.text) {
+      const text = normalizeText(element.textContent);
+      if (text !== options.text) return false;
+    }
+    return true;
+  }
+  function normalizeText(value) {
+    const normalized = value?.replace(/\s+/g, " ").trim();
+    return normalized || void 0;
   }
   function asString(value) {
     return typeof value === "string" ? value : void 0;
   }
   function asNumber(value) {
     return typeof value === "number" ? value : void 0;
+  }
+  function resolveEnvPlaceholders(value, env) {
+    return value.replace(/\{\{([A-Z0-9_]+)\}\}/g, (matched, name) => {
+      return Object.prototype.hasOwnProperty.call(env, name) ? env[name] ?? "" : matched;
+    });
+  }
+  function parseNonNegativeInteger(value) {
+    if (!value) return 0;
+    const parsed = Number.parseInt(value, 10);
+    if (!Number.isFinite(parsed) || parsed < 0) return 0;
+    return parsed;
   }
   function sleep3(ms) {
     return new Promise((resolve) => window.setTimeout(resolve, ms));
@@ -613,9 +629,13 @@
       this.options = options;
     }
     inputDebounce = /* @__PURE__ */ new WeakMap();
+    hoverDebounce = /* @__PURE__ */ new WeakMap();
+    lastHoverRecordedAt = /* @__PURE__ */ new WeakMap();
     disposed = false;
     install() {
       document.addEventListener("click", this.onClick, true);
+      document.addEventListener("pointerover", this.onPointerOver, true);
+      document.addEventListener("mouseover", this.onMouseOver, true);
       document.addEventListener("input", this.onInput, true);
       document.addEventListener("change", this.onChange, true);
       document.addEventListener("submit", this.onSubmit, true);
@@ -624,6 +644,8 @@
       if (this.disposed) return;
       this.disposed = true;
       document.removeEventListener("click", this.onClick, true);
+      document.removeEventListener("pointerover", this.onPointerOver, true);
+      document.removeEventListener("mouseover", this.onMouseOver, true);
       document.removeEventListener("input", this.onInput, true);
       document.removeEventListener("change", this.onChange, true);
       document.removeEventListener("submit", this.onSubmit, true);
@@ -632,6 +654,7 @@
       const target = event.target;
       if (!(target instanceof Element)) return;
       if (isExtensionInjectedNode(target)) return;
+      const clickTarget = normalizeClickTarget(target);
       const mode = this.options.getMode();
       if (mode === "asserting") {
         event.preventDefault();
@@ -640,17 +663,60 @@
         return;
       }
       if (mode !== "recording") return;
+      const waitStrategy = createPopupOpenWaitStrategy(clickTarget);
       this.recordAfterNetworkObservation(() => ({
         step_id: createStepId("click"),
         action: "click",
-        selectors: this.selectorEngine.createCandidates(target),
+        selectors: this.selectorEngine.createCandidates(clickTarget),
         params: {
           button: event.button === 2 ? "right" : "left",
-          click_count: event.detail || 1
+          click_count: event.detail || 1,
+          ...createClickTargetHints(clickTarget)
         },
+        ...waitStrategy ? { wait_strategy: waitStrategy } : {},
         options: { screenshot: false, failure_policy: "stop" }
       }));
     };
+    onPointerOver = (event) => {
+      this.recordHoverIntent(event, "pointerover");
+    };
+    onMouseOver = (event) => {
+      this.recordHoverIntent(event, "mouseover");
+    };
+    recordHoverIntent(event, sourceEvent) {
+      if (this.options.getMode() !== "recording") return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (isExtensionInjectedNode(target)) return;
+      const hoverTarget = normalizeClickTarget(target);
+      if (!isPopupTrigger(hoverTarget)) return;
+      const relatedTarget = event.relatedTarget;
+      if (relatedTarget instanceof Node && hoverTarget.contains(relatedTarget)) return;
+      const lastRecordedAt = this.lastHoverRecordedAt.get(hoverTarget) ?? 0;
+      if (Date.now() - lastRecordedAt < 1500) return;
+      const existingTimer = this.hoverDebounce.get(hoverTarget);
+      if (existingTimer) window.clearTimeout(existingTimer);
+      const timer = window.setTimeout(() => {
+        if (!isPopupOpenForTrigger(hoverTarget)) return;
+        const waitStrategy = createPopupOpenWaitStrategy(hoverTarget, { allowExpanded: true });
+        this.lastHoverRecordedAt.set(hoverTarget, Date.now());
+        this.recordAfterNetworkObservation(
+          () => ({
+            step_id: createStepId("hover"),
+            action: "hover",
+            selectors: this.selectorEngine.createCandidates(hoverTarget),
+            params: {
+              source_event: sourceEvent,
+              ...createClickTargetHints(hoverTarget)
+            },
+            ...waitStrategy ? { wait_strategy: waitStrategy } : {},
+            options: { screenshot: false, failure_policy: "stop" }
+          }),
+          0
+        );
+      }, 250);
+      this.hoverDebounce.set(hoverTarget, timer);
+    }
     onInput = (event) => {
       if (this.options.getMode() !== "recording") return;
       const target = event.target;
@@ -659,7 +725,7 @@
       const previous = this.inputDebounce.get(target);
       if (previous) window.clearTimeout(previous);
       const timer = window.setTimeout(() => {
-        const value = target instanceof HTMLInputElement && target.type === "password" ? "{{ENV_PWD}}" : target.value;
+        const value = isSensitivePasswordInput(target) ? "{{ENV_PWD}}" : target.value;
         this.recordAfterNetworkObservation(() => ({
           step_id: createStepId("input"),
           action: "input",
@@ -747,7 +813,7 @@
         const networkChanged = after.lastActiveAt > before.lastActiveAt || after.pending > before.pending;
         if (networkChanged) {
           step.wait_strategy = createNetworkIdleWait();
-        } else {
+        } else if (!step.wait_strategy) {
           step.wait_strategy = { mode: "none" };
         }
         this.commitStep(step);
@@ -765,8 +831,122 @@
       timeout: 5e3
     };
   }
+  var CLICK_TARGET_SELECTOR = [
+    "button",
+    "[role='button']",
+    "[role='menuitem']",
+    "[role='option']",
+    "[role='tab']",
+    "[aria-haspopup]",
+    "a[href]",
+    "input",
+    "select",
+    "textarea",
+    "summary",
+    "[onclick]",
+    "[tabindex]:not([tabindex='-1'])"
+  ].join(",");
+  function normalizeClickTarget(element) {
+    return element.closest(CLICK_TARGET_SELECTOR) ?? element;
+  }
+  function createClickTargetHints(element) {
+    const hints = {};
+    const ariaLabel = normalizedAttribute(element, "aria-label");
+    const role = normalizedAttribute(element, "role");
+    const text = normalizeText2(element.textContent);
+    if (ariaLabel) hints.aria_label = ariaLabel;
+    if (role) hints.role = role;
+    if (text && text.length <= 80) hints.text = text;
+    return hints;
+  }
+  function isPopupTrigger(element) {
+    const hasPopup = element.getAttribute("aria-haspopup");
+    return Boolean(hasPopup && hasPopup !== "false");
+  }
+  function isPopupOpenForTrigger(element) {
+    if (element.getAttribute("aria-expanded") === "true") return true;
+    const controlledId = element.getAttribute("aria-controls");
+    if (controlledId) {
+      const controlled = document.getElementById(controlledId);
+      if (controlled && isVisible2(controlled)) return true;
+    }
+    const hasPopup = element.getAttribute("aria-haspopup");
+    if (!hasPopup || hasPopup === "false") return false;
+    return createPopupVisibilitySelectors(element, hasPopup).some((selector) => {
+      if (selector.type === "id") {
+        const byId = document.getElementById(selector.value);
+        return Boolean(byId && isVisible2(byId));
+      }
+      if (selector.type !== "css") return false;
+      try {
+        return Array.from(document.querySelectorAll(selector.value)).some(isVisible2);
+      } catch {
+        return false;
+      }
+    });
+  }
+  function createPopupOpenWaitStrategy(element, options = {}) {
+    const hasPopup = element.getAttribute("aria-haspopup");
+    if (!hasPopup || hasPopup === "false") return void 0;
+    if (!options.allowExpanded && element.getAttribute("aria-expanded") === "true") return void 0;
+    const selectors = createPopupVisibilitySelectors(element, hasPopup);
+    if (!selectors.length) return void 0;
+    return {
+      mode: "element_visible",
+      timeout: 3e3,
+      selectors
+    };
+  }
+  function createPopupVisibilitySelectors(element, hasPopup) {
+    const selectors = [];
+    const controlledId = element.getAttribute("aria-controls");
+    const normalizedPopupType = hasPopup.toLowerCase();
+    if (controlledId && !isProbablyDynamicId(controlledId)) {
+      selectors.push({ type: "id", value: controlledId });
+    }
+    if (normalizedPopupType === "listbox") {
+      selectors.push({ type: "css", value: "[role='listbox']:not([hidden])" });
+    } else if (normalizedPopupType === "dialog") {
+      selectors.push({ type: "css", value: "[role='dialog']:not([hidden])" });
+    } else {
+      selectors.push({ type: "css", value: "[role='menu']:not([hidden])" });
+      selectors.push({ type: "css", value: "[role='listbox']:not([hidden])" });
+    }
+    selectors.push({ type: "css", value: ".el-popper:not([aria-hidden='true'])" });
+    selectors.push({ type: "css", value: ".el-dropdown__popper:not([aria-hidden='true'])" });
+    selectors.push({ type: "css", value: ".el-select__popper:not([aria-hidden='true'])" });
+    return selectors;
+  }
+  function isProbablyDynamicId(id) {
+    return /^(el-id|radix-|headlessui-|react-aria|mui-|:r)[-_:\d]/i.test(id);
+  }
+  function normalizedAttribute(element, name) {
+    return normalizeText2(element.getAttribute(name));
+  }
+  function normalizeText2(value) {
+    const normalized = value?.replace(/\s+/g, " ").trim();
+    return normalized || void 0;
+  }
+  function isVisible2(element) {
+    if (element.closest("[hidden], [aria-hidden='true'], [inert]")) return false;
+    const rect = element.getBoundingClientRect();
+    const style = window.getComputedStyle(element);
+    return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0 && style.pointerEvents !== "none";
+  }
   function isExtensionInjectedNode(element) {
     return Boolean(element.closest("[data-sans-recorder-ui='true']"));
+  }
+  function isSensitivePasswordInput(element) {
+    if (!(element instanceof HTMLInputElement)) return false;
+    if (element.type === "password") return true;
+    const hints = [
+      element.autocomplete,
+      element.name,
+      element.id,
+      element.getAttribute("aria-label"),
+      element.getAttribute("placeholder")
+    ].filter(Boolean).join(" ").toLowerCase();
+    return /(password|passwd|passcode|pwd)/.test(hints);
   }
 
   // src/content/selector-engine.ts
@@ -774,7 +954,7 @@
     createCandidates(element) {
       const candidates = [];
       const id = element.getAttribute("id");
-      if (id) {
+      if (id && !isProbablyDynamicId2(id)) {
         candidates.push({ type: "id", value: id });
         candidates.push({ type: "css", value: `#${CSS.escape(id)}` });
       }
@@ -796,6 +976,41 @@
         candidates.push({
           type: "css",
           value: `${element.localName}[aria-label="${CSS.escape(ariaLabel)}"]`
+        });
+      }
+      const title = element.getAttribute("title");
+      if (title) {
+        candidates.push({
+          type: "css",
+          value: `${element.localName}[title="${CSS.escape(title)}"]`
+        });
+      }
+      const role = element.getAttribute("role");
+      const ariaHasPopup = element.getAttribute("aria-haspopup");
+      const ariaControls = element.getAttribute("aria-controls");
+      if (ariaControls && !isProbablyDynamicId2(ariaControls)) {
+        candidates.push({
+          type: "css",
+          value: `${element.localName}[aria-controls="${CSS.escape(ariaControls)}"]`
+        });
+      }
+      const stableClassSelector = createStableClassSelector(element);
+      if (stableClassSelector) {
+        if (ariaHasPopup) {
+          candidates.push({
+            type: "css",
+            value: `${element.localName}${stableClassSelector}[aria-haspopup="${CSS.escape(ariaHasPopup)}"]`
+          });
+        }
+        if (role) {
+          candidates.push({
+            type: "css",
+            value: `${element.localName}${stableClassSelector}[role="${CSS.escape(role)}"]`
+          });
+        }
+        candidates.push({
+          type: "css",
+          value: `${element.localName}${stableClassSelector}`
         });
       }
       candidates.push({ type: "css", value: this.createStableCssPath(element) });
@@ -841,7 +1056,8 @@
           }
         }
         parts.unshift(part);
-        if (cursor.id || cursor.getAttribute("data-testid")) break;
+        const cursorId = cursor.getAttribute("id");
+        if (cursorId && !isProbablyDynamicId2(cursorId) || cursor.getAttribute("data-testid")) break;
         cursor = cursor.parentElement;
       }
       return parts.join(" > ");
@@ -856,6 +1072,25 @@
       });
     }
   };
+  function createStableClassSelector(element) {
+    const classNames = Array.from(element.classList).filter(isStableClassName).slice(0, 3);
+    return classNames.length ? `.${classNames.map((className) => CSS.escape(className)).join(".")}` : "";
+  }
+  function isStableClassName(className) {
+    if (!className) return false;
+    if (/^(is|has)-/.test(className)) return false;
+    if (/^(sm|md|lg|xl|2xl):/.test(className)) return false;
+    if (/^(w|h|min-w|min-h|max-w|max-h|m|mx|my|mt|mr|mb|ml|p|px|py|pt|pr|pb|pl)-/.test(className)) {
+      return false;
+    }
+    if (/^(text|bg|border|rounded|shadow|flex|grid|block|hidden|inline|items|justify|gap)-/.test(className)) {
+      return false;
+    }
+    return true;
+  }
+  function isProbablyDynamicId2(id) {
+    return /^(el-id|radix-|headlessui-|react-aria|mui-|:r)[-_:\d]/i.test(id);
+  }
 
   // src/content/controller.ts
   var ContentController = class {
@@ -933,11 +1168,37 @@
           );
           this.broadcastState();
           return this.state();
+        case "SANS_SET_STEP_WAIT":
+          this.script = replaceSteps(
+            this.script,
+            this.script.steps.map((step) => {
+              if (step.step_id !== command.stepId) return step;
+              if (command.waitMs === null) {
+                const { wait_strategy: _removed, ...rest } = step;
+                return rest;
+              }
+              if (command.waitMs <= 0) {
+                return {
+                  ...step,
+                  wait_strategy: { mode: "none" }
+                };
+              }
+              return {
+                ...step,
+                wait_strategy: {
+                  mode: "timeout",
+                  timeout: command.waitMs
+                }
+              };
+            })
+          );
+          this.broadcastState();
+          return this.state();
         case "SANS_PLAYBACK": {
           const script = command.script ? validateSansScript(command.script) : this.script;
           this.script = script;
           this.setMode("idle");
-          await this.playbackEngine.run(script);
+          await this.playbackEngine.run(script, command.env ?? {});
           return this.state();
         }
         default:
@@ -997,7 +1258,7 @@
     }
   };
   function isSidePanelCommand(message) {
-    return message.type === "SANS_GET_STATE" || message.type === "SANS_SET_MODE" || message.type === "SANS_CLEAR" || message.type === "SANS_PLAYBACK" || message.type === "SANS_IMPORT" || message.type === "SANS_MARK_SCREENSHOT";
+    return message.type === "SANS_GET_STATE" || message.type === "SANS_SET_MODE" || message.type === "SANS_CLEAR" || message.type === "SANS_PLAYBACK" || message.type === "SANS_IMPORT" || message.type === "SANS_MARK_SCREENSHOT" || message.type === "SANS_SET_STEP_WAIT";
   }
 
   // src/content/index.ts

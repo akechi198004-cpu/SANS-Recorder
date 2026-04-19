@@ -20,6 +20,14 @@ export type PlaybackProgress =
 
 type PlaybackEnv = Record<string, string>;
 
+type ElementQueryOptions = {
+  preferVisible?: boolean;
+  requireVisible?: boolean;
+  text?: string;
+  ariaLabel?: string;
+  role?: string;
+};
+
 /**
  * Playback Engine，负责把 SANS-JSON 步骤解释成当前页面上的真实动作。
  *
@@ -98,17 +106,20 @@ export class PlaybackEngine {
         return;
 
       case "click": {
-        const element = await this.requiredElement(step);
+        const element = await this.requiredElement(step, createPointerQueryOptions(step));
         await this.focusTarget(element);
         dispatchClickSequence(element, {
           button: step.params?.button === "right" ? "right" : "left",
           clickCount: asNumber(step.params?.click_count) ?? 1,
         });
+        this.updatePopupWaitTarget(step, element);
         return;
       }
 
       case "input": {
-        const element = await this.requiredElement<HTMLInputElement | HTMLTextAreaElement>(step);
+        const element = await this.requiredElement<HTMLInputElement | HTMLTextAreaElement>(step, {
+          preferVisible: true,
+        });
         if (!(element instanceof HTMLInputElement) && !(element instanceof HTMLTextAreaElement)) {
           throw new Error(`${step.step_id}: input 目标不是输入元素`);
         }
@@ -122,7 +133,7 @@ export class PlaybackEngine {
       }
 
       case "select": {
-        const element = await this.requiredElement<HTMLSelectElement>(step);
+        const element = await this.requiredElement<HTMLSelectElement>(step, { preferVisible: true });
         if (!(element instanceof HTMLSelectElement)) {
           throw new Error(`${step.step_id}: select 目标不是下拉框`);
         }
@@ -142,9 +153,10 @@ export class PlaybackEngine {
       }
 
       case "hover": {
-        const element = await this.requiredElement(step);
+        const element = await this.requiredElement(step, createPointerQueryOptions(step));
         await this.focusTarget(element);
         dispatchHoverSequence(element);
+        this.updatePopupWaitTarget(step, element);
         return;
       }
 
@@ -153,7 +165,7 @@ export class PlaybackEngine {
         if (!key) throw new Error(`${step.step_id}: key_press 缺少 params.key`);
 
         const target = step.selectors?.length
-          ? await this.requiredElement<HTMLElement>(step)
+          ? await this.requiredElement<HTMLElement>(step, { preferVisible: true })
           : (document.activeElement as HTMLElement | null) ?? document.body;
 
         await this.focusTarget(target);
@@ -162,7 +174,7 @@ export class PlaybackEngine {
       }
 
       case "upload": {
-        const element = await this.requiredElement<HTMLInputElement>(step);
+        const element = await this.requiredElement<HTMLInputElement>(step, { preferVisible: true });
         await this.focusTarget(element);
 
         if (!(element instanceof HTMLInputElement) || element.type !== "file") {
@@ -284,8 +296,11 @@ export class PlaybackEngine {
     }
   }
 
-  private async requiredElement<T extends Element = Element>(step: SansStep): Promise<T> {
-    const element = this.selectorEngine.query(step.selectors ?? []);
+  private async requiredElement<T extends Element = Element>(
+    step: SansStep,
+    options: ElementQueryOptions = {},
+  ): Promise<T> {
+    const element = this.findBestElement(step.selectors ?? [], options);
     if (!element) throw new Error(`${step.step_id}: 未找到目标元素`);
     return element as T;
   }
@@ -300,7 +315,7 @@ export class PlaybackEngine {
     const startedAt = Date.now();
 
     while (Date.now() - startedAt <= timeout) {
-      const element = this.selectorEngine.query(selectors);
+      const element = this.findBestElement(selectors, { preferVisible: true, requireVisible: true });
       if (element && isVisible(element)) {
         await this.debugOverlay.flash(element);
         return;
@@ -311,6 +326,65 @@ export class PlaybackEngine {
 
     throw new Error("element_visible 等待超时");
   }
+
+  private findBestElement(selectors: SelectorCandidate[], options: ElementQueryOptions): Element | null {
+    const fallback = options.requireVisible ? null : this.selectorEngine.query(selectors);
+    const hintedVisible = this.queryMatchingElement(selectors, { ...options, requireVisible: true });
+    if (hintedVisible) return hintedVisible;
+    if (options.preferVisible) {
+      const visible = this.queryMatchingElement(selectors, { requireVisible: true });
+      if (visible) return visible;
+    }
+
+    return fallback;
+  }
+
+  private queryMatchingElement(selectors: SelectorCandidate[], options: ElementQueryOptions): Element | null {
+    for (const selector of selectors) {
+      const css = this.selectorEngine.toCssSelector(selector);
+      if (!css) continue;
+
+      try {
+        for (const element of document.querySelectorAll(css)) {
+          if (options.requireVisible && !isVisible(element)) continue;
+          if (!matchesHints(element, options)) continue;
+          return element;
+        }
+      } catch {
+        // 单个等待选择器非法时跳过，不影响后续候选选择器。
+      }
+    }
+
+    return null;
+  }
+
+  private updatePopupWaitTarget(step: SansStep, element: Element): void {
+    if (step.wait_strategy?.mode !== "element_visible") return;
+
+    const hasPopup = element.getAttribute("aria-haspopup");
+    const controlledId = element.getAttribute("aria-controls");
+    if (!hasPopup || hasPopup === "false" || !controlledId) return;
+
+    const currentControlledSelector: SelectorCandidate = { type: "id", value: controlledId };
+    const remainingSelectors = (step.wait_strategy.selectors ?? []).filter((selector) => {
+      return selector.type !== "id" && selector.value !== `#${CSS.escape(controlledId)}`;
+    });
+
+    step.wait_strategy.selectors = [currentControlledSelector, ...remainingSelectors];
+  }
+}
+
+function createPointerQueryOptions(step: SansStep): ElementQueryOptions {
+  const options: ElementQueryOptions = { preferVisible: true };
+  const text = asString(step.params?.text);
+  const ariaLabel = asString(step.params?.aria_label);
+  const role = asString(step.params?.role);
+
+  if (text) options.text = text;
+  if (ariaLabel) options.ariaLabel = ariaLabel;
+  if (role) options.role = role;
+
+  return options;
 }
 
 function readElementValue(element: Element, attr: string): string {
@@ -321,16 +395,44 @@ function readElementValue(element: Element, attr: string): string {
 }
 
 function isVisible(element: Element): boolean {
+  if (element.closest("[hidden], [aria-hidden='true'], [inert]")) return false;
+
   const rect = element.getBoundingClientRect();
   const style = window.getComputedStyle(element);
 
   return (
     rect.width > 0 &&
     rect.height > 0 &&
+    rect.bottom > 0 &&
+    rect.right > 0 &&
+    rect.top < window.innerHeight &&
+    rect.left < window.innerWidth &&
     style.display !== "none" &&
     style.visibility !== "hidden" &&
-    Number(style.opacity) !== 0
+    Number(style.opacity) !== 0 &&
+    style.pointerEvents !== "none"
   );
+}
+
+function matchesHints(element: Element, options: ElementQueryOptions): boolean {
+  if (options.role && element.getAttribute("role") !== options.role) return false;
+
+  if (options.ariaLabel) {
+    const ariaLabel = normalizeText(element.getAttribute("aria-label"));
+    if (ariaLabel !== options.ariaLabel) return false;
+  }
+
+  if (options.text) {
+    const text = normalizeText(element.textContent);
+    if (text !== options.text) return false;
+  }
+
+  return true;
+}
+
+function normalizeText(value: string | null | undefined): string | undefined {
+  const normalized = value?.replace(/\s+/g, " ").trim();
+  return normalized || undefined;
 }
 
 function asString(value: unknown): string | undefined {

@@ -11,7 +11,7 @@ export class SelectorEngine {
     const candidates: SelectorCandidate[] = [];
 
     const id = element.getAttribute("id");
-    if (id) {
+    if (id && !isProbablyDynamicId(id)) {
       candidates.push({ type: "id", value: id });
       candidates.push({ type: "css", value: `#${CSS.escape(id)}` });
     }
@@ -36,6 +36,47 @@ export class SelectorEngine {
       candidates.push({
         type: "css",
         value: `${element.localName}[aria-label="${CSS.escape(ariaLabel)}"]`,
+      });
+    }
+
+    const title = element.getAttribute("title");
+    if (title) {
+      candidates.push({
+        type: "css",
+        value: `${element.localName}[title="${CSS.escape(title)}"]`,
+      });
+    }
+
+    const role = element.getAttribute("role");
+    const ariaHasPopup = element.getAttribute("aria-haspopup");
+
+    const ariaControls = element.getAttribute("aria-controls");
+    if (ariaControls && !isProbablyDynamicId(ariaControls)) {
+      candidates.push({
+        type: "css",
+        value: `${element.localName}[aria-controls="${CSS.escape(ariaControls)}"]`,
+      });
+    }
+
+    const stableClassSelector = createStableClassSelector(element);
+    if (stableClassSelector) {
+      if (ariaHasPopup) {
+        candidates.push({
+          type: "css",
+          value: `${element.localName}${stableClassSelector}[aria-haspopup="${CSS.escape(ariaHasPopup)}"]`,
+        });
+      }
+
+      if (role) {
+        candidates.push({
+          type: "css",
+          value: `${element.localName}${stableClassSelector}[role="${CSS.escape(role)}"]`,
+        });
+      }
+
+      candidates.push({
+        type: "css",
+        value: `${element.localName}${stableClassSelector}`,
       });
     }
 
@@ -93,7 +134,8 @@ export class SelectorEngine {
 
       parts.unshift(part);
 
-      if (cursor.id || cursor.getAttribute("data-testid")) break;
+      const cursorId = cursor.getAttribute("id");
+      if ((cursorId && !isProbablyDynamicId(cursorId)) || cursor.getAttribute("data-testid")) break;
       cursor = cursor.parentElement;
     }
 
@@ -110,4 +152,30 @@ export class SelectorEngine {
       return true;
     });
   }
+}
+
+function createStableClassSelector(element: Element): string {
+  const classNames = Array.from(element.classList)
+    .filter(isStableClassName)
+    .slice(0, 3);
+
+  return classNames.length ? `.${classNames.map((className) => CSS.escape(className)).join(".")}` : "";
+}
+
+function isStableClassName(className: string): boolean {
+  if (!className) return false;
+  if (/^(is|has)-/.test(className)) return false;
+  if (/^(sm|md|lg|xl|2xl):/.test(className)) return false;
+  if (/^(w|h|min-w|min-h|max-w|max-h|m|mx|my|mt|mr|mb|ml|p|px|py|pt|pr|pb|pl)-/.test(className)) {
+    return false;
+  }
+  if (/^(text|bg|border|rounded|shadow|flex|grid|block|hidden|inline|items|justify|gap)-/.test(className)) {
+    return false;
+  }
+
+  return true;
+}
+
+function isProbablyDynamicId(id: string): boolean {
+  return /^(el-id|radix-|headlessui-|react-aria|mui-|:r)[-_:\d]/i.test(id);
 }

@@ -36,6 +36,6 @@ async function forwardToActiveTab(command) {
   }
 }
 function isSidePanelCommand(message) {
-  return message.type === "SANS_GET_STATE" || message.type === "SANS_SET_MODE" || message.type === "SANS_CLEAR" || message.type === "SANS_PLAYBACK" || message.type === "SANS_IMPORT" || message.type === "SANS_MARK_SCREENSHOT";
+  return message.type === "SANS_GET_STATE" || message.type === "SANS_SET_MODE" || message.type === "SANS_CLEAR" || message.type === "SANS_PLAYBACK" || message.type === "SANS_IMPORT" || message.type === "SANS_MARK_SCREENSHOT" || message.type === "SANS_SET_STEP_WAIT";
 }
 //# sourceMappingURL=background.js.map

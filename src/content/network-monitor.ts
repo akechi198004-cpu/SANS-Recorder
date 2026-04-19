@@ -8,8 +8,9 @@
  * - 执行 wait_strategy.network_idle 时，等待当前页面请求数量归零并持续安静一小段时间。
  *
  * 技术说明：
- * - Content Script 默认运行在 isolated world，直接 patch window.fetch 只能影响隔离世界。
- * - 所以这里向页面主世界注入脚本，再通过 CustomEvent 把 pending 数同步回 content script。
+ * - `public/network-probe.js` 通过 manifest 的 `world: "MAIN"` 运行在页面主世界。
+ * - 本类只监听主世界探针派发的 CustomEvent，避免在 content script 中插入 inline script。
+ * - 这样可以绕开页面 CSP 对 inline script 的限制，也不会在 document_start 早期挂载失败。
  */
 export class NetworkMonitor {
   private pendingCount = 0;
@@ -25,58 +26,6 @@ export class NetworkMonitor {
       this.pendingCount = Math.max(0, Number(detail?.pending ?? 0));
       this.lastActiveAt = Date.now();
     });
-
-    const script = document.createElement("script");
-    script.textContent = `
-      (() => {
-        if (window.__SANS_NETWORK_PROBE_INSTALLED__) return;
-        window.__SANS_NETWORK_PROBE_INSTALLED__ = true;
-
-        let pending = 0;
-        const publish = () => {
-          window.dispatchEvent(new CustomEvent("sans:network-count", { detail: { pending } }));
-        };
-        const inc = () => {
-          pending += 1;
-          publish();
-        };
-        const dec = () => {
-          pending = Math.max(0, pending - 1);
-          publish();
-        };
-
-        const rawFetch = window.fetch;
-        if (typeof rawFetch === "function") {
-          window.fetch = async (...args) => {
-            inc();
-            try {
-              return await rawFetch.apply(window, args);
-            } finally {
-              dec();
-            }
-          };
-        }
-
-        const rawOpen = XMLHttpRequest.prototype.open;
-        const rawSend = XMLHttpRequest.prototype.send;
-
-        XMLHttpRequest.prototype.open = function (...args) {
-          this.__SANS_TRACKED__ = false;
-          return rawOpen.apply(this, args);
-        };
-
-        XMLHttpRequest.prototype.send = function (...args) {
-          if (!this.__SANS_TRACKED__) {
-            this.__SANS_TRACKED__ = true;
-            inc();
-            this.addEventListener("loadend", dec, { once: true });
-          }
-          return rawSend.apply(this, args);
-        };
-      })();
-    `;
-
-    appendScriptWhenReady(script);
   }
 
   snapshot(): { pending: number; lastActiveAt: number } {
@@ -103,25 +52,6 @@ export class NetworkMonitor {
 
     throw new Error("network_idle 等待超时");
   }
-}
-
-function appendScriptWhenReady(script: HTMLScriptElement): void {
-  const target = document.documentElement || document.head || document.body;
-
-  if (target) {
-    target.appendChild(script);
-    script.remove();
-    return;
-  }
-
-  document.addEventListener(
-    "DOMContentLoaded",
-    () => {
-      (document.documentElement || document.head || document.body)?.appendChild(script);
-      script.remove();
-    },
-    { once: true },
-  );
 }
 
 function sleep(ms: number): Promise<void> {

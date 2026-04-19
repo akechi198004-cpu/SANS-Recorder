@@ -33,6 +33,18 @@
         </label>
       </section>
 
+      <section class="env-editor" aria-label="环境参数">
+        <h2>环境参数</h2>
+        <label>
+          ENV_PWD
+          <input id="envPwdInput" type="password" autocomplete="current-password" placeholder="回放时替换 {{ENV_PWD}}" />
+        </label>
+        <label>
+          默认步骤间等待（毫秒）
+          <input id="defaultWaitInput" type="number" min="0" step="100" value="500" />
+        </label>
+      </section>
+
       <section class="steps-header">
         <h2>步骤序列</h2>
         <span id="stepCount">0</span>

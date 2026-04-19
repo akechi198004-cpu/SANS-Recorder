@@ -106,6 +106,119 @@
 
 ---
 
+### 4.4 自定义下拉菜单与弹出菜单约束
+
+`select` 动作只表示原生 HTML `<select>` 元素。对于 Element Plus、Ant Design、MUI、Headless UI 等组件库实现的自定义下拉菜单、菜单按钮、组合框或弹出菜单，不得强行记录为 `select`，必须拆分为基础交互动作。
+
+#### 4.4.1 点击触发型下拉
+
+当控件通过点击展开菜单时，应记录为：
+
+1. `click` 触发按钮或触发元素
+2. `wait_strategy.mode = "element_visible"` 等待弹出菜单可见
+3. `click` 目标菜单项
+
+触发元素通常具备以下特征之一：
+
+- `aria-haspopup`
+- `aria-expanded`
+- `aria-controls`
+- `role="button"`
+- 组件库下拉容器内的 `button`
+
+示例：
+
+```json
+{
+  "step_id": "s_menu_open",
+  "action": "click",
+  "selectors": [
+    { "type": "css", "value": "button.el-button[aria-haspopup=\"menu\"]" }
+  ],
+  "params": {
+    "button": "left",
+    "click_count": 1,
+    "role": "button",
+    "text": "システム設定"
+  },
+  "wait_strategy": {
+    "mode": "element_visible",
+    "timeout": 3000,
+    "selectors": [
+      { "type": "css", "value": "[role=\"menu\"]:not([hidden])" },
+      { "type": "css", "value": ".el-dropdown__popper:not([aria-hidden=\"true\"])" }
+    ]
+  },
+  "options": { "screenshot": false, "failure_policy": "stop" }
+}
+```
+
+#### 4.4.2 悬停触发型下拉
+
+当控件通过鼠标悬停展开菜单时，应记录为：
+
+1. `hover` 触发按钮或触发元素
+2. `wait_strategy.mode = "element_visible"` 等待弹出菜单可见
+3. `click` 目标菜单项
+
+示例：
+
+```json
+{
+  "step_id": "s_menu_hover",
+  "action": "hover",
+  "selectors": [
+    { "type": "css", "value": "button.el-button[aria-haspopup=\"menu\"]" }
+  ],
+  "params": {
+    "source_event": "mouseover",
+    "role": "button",
+    "text": "システム設定"
+  },
+  "wait_strategy": {
+    "mode": "element_visible",
+    "timeout": 3000,
+    "selectors": [
+      { "type": "css", "value": "[role=\"menu\"]:not([hidden])" },
+      { "type": "css", "value": ".el-dropdown__popper:not([aria-hidden=\"true\"])" }
+    ]
+  },
+  "options": { "screenshot": false, "failure_policy": "stop" }
+}
+```
+
+菜单项选择仍使用 `click`，并建议记录 `role`、`text`、`aria_label` 等辅助参数，以便回放时优先匹配可见菜单项：
+
+```json
+{
+  "step_id": "s_menu_item",
+  "action": "click",
+  "selectors": [
+    { "type": "css", "value": "[role=\"menuitem\"]" }
+  ],
+  "params": {
+    "button": "left",
+    "click_count": 1,
+    "role": "menuitem",
+    "text": "設定項目"
+  },
+  "wait_strategy": { "mode": "none" },
+  "options": { "screenshot": false, "failure_policy": "stop" }
+}
+```
+
+#### 4.4.3 选择器与可见性约束
+
+录制器和执行器应遵守以下规则：
+
+- 点击或悬停事件的目标应归一化到最近的真实交互元素，例如 `button`、`[role="button"]`、`[aria-haspopup]`、`[role="menuitem"]`、`[role="option"]`，不得优先记录内部图标或纯文本节点。
+- `el-id-*`、`radix-*`、`headlessui-*`、`mui-*`、`:r*` 等运行时生成 ID 不应作为稳定选择器优先项。
+- `aria-controls` 可用于回放时从当前触发元素动态定位弹出层，但不应把录制时的动态 ID 当作长期稳定选择器。
+- `element_visible` 必须匹配真实可见元素；隐藏元素、`hidden`、`aria-hidden="true"`、`inert`、`display: none`、`visibility: hidden`、`opacity: 0`、`pointer-events: none` 或不在视口内的元素不得视为可见。
+- 当同一选择器匹配多个元素时，执行器应优先选择可见元素；对于菜单项，应优先选择同时匹配 `role`、`text`、`aria_label` 等辅助参数的可见元素。
+
+---
+
 ## 5. 等待机制（Wait Strategy）
 
 用于定义动作执行后的等待逻辑，以确保脚本稳定性。
