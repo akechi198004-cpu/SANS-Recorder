@@ -631,6 +631,7 @@
     inputDebounce = /* @__PURE__ */ new WeakMap();
     hoverDebounce = /* @__PURE__ */ new WeakMap();
     lastHoverRecordedAt = /* @__PURE__ */ new WeakMap();
+    pendingFlushTasks = /* @__PURE__ */ new Map();
     disposed = false;
     install() {
       document.addEventListener("click", this.onClick, true);
@@ -650,7 +651,16 @@
       document.removeEventListener("change", this.onChange, true);
       document.removeEventListener("submit", this.onSubmit, true);
     }
+    flushPendingTasks() {
+      const entries = Array.from(this.pendingFlushTasks.entries());
+      this.pendingFlushTasks.clear();
+      for (const [timerId, task] of entries) {
+        window.clearTimeout(timerId);
+        task();
+      }
+    }
     onClick = (event) => {
+      this.flushPendingTasks();
       const target = event.target;
       if (!(target instanceof Element)) return;
       if (isExtensionInjectedNode(target)) return;
@@ -695,8 +705,11 @@
       const lastRecordedAt = this.lastHoverRecordedAt.get(hoverTarget) ?? 0;
       if (Date.now() - lastRecordedAt < 1500) return;
       const existingTimer = this.hoverDebounce.get(hoverTarget);
-      if (existingTimer) window.clearTimeout(existingTimer);
-      const timer = window.setTimeout(() => {
+      if (existingTimer) {
+        window.clearTimeout(existingTimer);
+        this.pendingFlushTasks.delete(existingTimer);
+      }
+      const task = () => {
         if (!isPopupOpenForTrigger(hoverTarget)) return;
         const waitStrategy = createPopupOpenWaitStrategy(hoverTarget, { allowExpanded: true });
         this.lastHoverRecordedAt.set(hoverTarget, Date.now());
@@ -714,7 +727,12 @@
           }),
           0
         );
+      };
+      const timer = window.setTimeout(() => {
+        this.pendingFlushTasks.delete(timer);
+        task();
       }, 250);
+      this.pendingFlushTasks.set(timer, task);
       this.hoverDebounce.set(hoverTarget, timer);
     }
     onInput = (event) => {
@@ -723,8 +741,11 @@
       if (!(target instanceof HTMLInputElement) && !(target instanceof HTMLTextAreaElement)) return;
       if (target instanceof HTMLInputElement && target.type === "file") return;
       const previous = this.inputDebounce.get(target);
-      if (previous) window.clearTimeout(previous);
-      const timer = window.setTimeout(() => {
+      if (previous) {
+        window.clearTimeout(previous);
+        this.pendingFlushTasks.delete(previous);
+      }
+      const task = () => {
         const value = isSensitivePasswordInput(target) ? "{{ENV_PWD}}" : target.value;
         this.recordAfterNetworkObservation(() => ({
           step_id: createStepId("input"),
@@ -736,12 +757,29 @@
           },
           options: { screenshot: false, failure_policy: "stop" }
         }));
+      };
+      const timer = window.setTimeout(() => {
+        this.pendingFlushTasks.delete(timer);
+        task();
       }, 300);
+      this.pendingFlushTasks.set(timer, task);
       this.inputDebounce.set(target, timer);
     };
     onChange = (event) => {
       if (this.options.getMode() !== "recording") return;
       const target = event.target;
+      if (target instanceof HTMLInputElement && target.type === "file") {
+        this.recordAfterNetworkObservation(() => ({
+          step_id: createStepId("upload"),
+          action: "upload",
+          selectors: this.selectorEngine.createCandidates(target),
+          params: {
+            files: Array.from(target.files ?? []).map((f) => f.name)
+          },
+          options: { screenshot: false, failure_policy: "stop" }
+        }));
+        return;
+      }
       if (target instanceof HTMLSelectElement) {
         this.recordAfterNetworkObservation(() => ({
           step_id: createStepId("select"),
@@ -755,28 +793,20 @@
         }));
         return;
       }
-      if (target instanceof HTMLInputElement && (target.type === "checkbox" || target.type === "radio")) {
-        this.recordAfterNetworkObservation(() => ({
-          step_id: createStepId("click"),
-          action: "click",
-          selectors: this.selectorEngine.createCandidates(target),
-          params: {
-            button: "left",
-            click_count: 1,
-            checked: target.checked
-          },
-          options: { screenshot: false, failure_policy: "stop" }
-        }));
-      }
     };
     onSubmit = (event) => {
+      this.flushPendingTasks();
       if (this.options.getMode() !== "recording") return;
       const form = event.target;
       if (!(form instanceof HTMLFormElement)) return;
+      let targetElement = form;
+      if (document.activeElement && form.contains(document.activeElement)) {
+        targetElement = document.activeElement;
+      }
       this.recordAfterNetworkObservation(() => ({
         step_id: createStepId("submit"),
         action: "key_press",
-        selectors: this.selectorEngine.createCandidates(form),
+        selectors: this.selectorEngine.createCandidates(targetElement),
         params: {
           key: "Enter",
           source_event: "submit"
@@ -811,7 +841,7 @@
         const after = this.networkMonitor.snapshot();
         const step = factory();
         const networkChanged = after.lastActiveAt > before.lastActiveAt || after.pending > before.pending;
-        if (networkChanged) {
+        if (networkChanged && (!step.wait_strategy || step.wait_strategy.mode === "none")) {
           step.wait_strategy = createNetworkIdleWait();
         } else if (!step.wait_strategy) {
           step.wait_strategy = { mode: "none" };
@@ -1057,7 +1087,15 @@
         }
         parts.unshift(part);
         const cursorId = cursor.getAttribute("id");
-        if (cursorId && !isProbablyDynamicId2(cursorId) || cursor.getAttribute("data-testid")) break;
+        if (cursorId && !isProbablyDynamicId2(cursorId)) {
+          parts[0] = `#${CSS.escape(cursorId)}`;
+          break;
+        }
+        const testId = cursor.getAttribute("data-testid");
+        if (testId) {
+          parts[0] = `[data-testid="${CSS.escape(testId)}"]`;
+          break;
+        }
         cursor = cursor.parentElement;
       }
       return parts.join(" > ");

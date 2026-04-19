@@ -50,18 +50,26 @@ async function init(): Promise<void> {
 }
 
 function bindEvents(): void {
-  elements.recordBtn.addEventListener("click", async () => {
+  const withError = (fn: () => Promise<void>) => async () => {
+    try {
+      await fn();
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  elements.recordBtn.addEventListener("click", withError(async () => {
     const nextMode: RecorderMode = currentState?.mode === "recording" ? "idle" : "recording";
     await sendCommand({ type: "SANS_SET_MODE", mode: nextMode });
     await refreshState();
-  });
+  }));
 
-  elements.assertBtn.addEventListener("click", async () => {
+  elements.assertBtn.addEventListener("click", withError(async () => {
     await sendCommand({ type: "SANS_SET_MODE", mode: "asserting" });
     await refreshState();
-  });
+  }));
 
-  elements.playBtn.addEventListener("click", async () => {
+  elements.playBtn.addEventListener("click", withError(async () => {
     await saveMetadataToJsonState();
     const script = currentState?.script;
     await sendCommand({
@@ -69,27 +77,27 @@ function bindEvents(): void {
       ...(script ? { script } : {}),
       env: collectPlaybackEnv(),
     });
-  });
+  }));
 
-  elements.clearBtn.addEventListener("click", async () => {
+  elements.clearBtn.addEventListener("click", withError(async () => {
     if (!window.confirm("确定清空当前标签页已录制步骤？")) return;
     await sendCommand({ type: "SANS_CLEAR" });
     await refreshState();
-  });
+  }));
 
-  elements.exportBtn.addEventListener("click", async () => {
+  elements.exportBtn.addEventListener("click", withError(async () => {
     await saveMetadataToJsonState();
     if (!currentState) return;
     elements.jsonBox.value = stringifySansJson(currentState.script);
     setStatus("JSON 已导出并通过 SANS Schema 校验");
-  });
+  }));
 
-  elements.importBtn.addEventListener("click", async () => {
+  elements.importBtn.addEventListener("click", withError(async () => {
     const script = parseSansJson(elements.jsonBox.value);
     await sendCommand({ type: "SANS_IMPORT", script });
     await refreshState();
     setStatus("JSON 已导入并通过 SANS Schema 校验");
-  });
+  }));
 
   elements.caseNameInput.addEventListener("change", () => {
     void saveMetadataToJsonState();

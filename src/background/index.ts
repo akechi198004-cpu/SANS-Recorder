@@ -50,6 +50,11 @@ async function forwardToActiveTab(command: SidePanelCommand): Promise<unknown> {
      */
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
+      files: ["network-probe.js"],
+      world: "MAIN",
+    });
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
       files: ["content.js"],
     });
 
