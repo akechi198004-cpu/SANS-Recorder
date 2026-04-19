@@ -174,7 +174,7 @@ export class SansRecorder {
     const step: SansStep = {
       step_id: createStepId("assert"),
       action: "assert",
-      selectors: assertion.selectors,
+      ...(assertion.selectors ? { selectors: assertion.selectors } : {}),
       assertion,
       wait_strategy: { mode: "none" },
       options: { screenshot: false, failure_policy: "stop" },
