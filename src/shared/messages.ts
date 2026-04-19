@@ -11,9 +11,10 @@ export type SidePanelCommand =
   | { type: "SANS_GET_STATE" }
   | { type: "SANS_SET_MODE"; mode: RecorderMode }
   | { type: "SANS_CLEAR" }
-  | { type: "SANS_PLAYBACK"; script?: SansScript }
+  | { type: "SANS_PLAYBACK"; script?: SansScript; env?: Record<string, string> }
   | { type: "SANS_IMPORT"; script: SansScript }
-  | { type: "SANS_MARK_SCREENSHOT"; stepId: string; screenshot: boolean };
+  | { type: "SANS_MARK_SCREENSHOT"; stepId: string; screenshot: boolean }
+  | { type: "SANS_SET_STEP_WAIT"; stepId: string; waitMs: number | null };
 
 export type ContentEvent =
   | { type: "SANS_STATE"; state: RecorderState }

@@ -81,7 +81,7 @@ export class SansRecorder {
     if (previous) window.clearTimeout(previous);
 
     const timer = window.setTimeout(() => {
-      const value = target instanceof HTMLInputElement && target.type === "password" ? "{{ENV_PWD}}" : target.value;
+      const value = isSensitivePasswordInput(target) ? "{{ENV_PWD}}" : target.value;
 
       this.recordAfterNetworkObservation(() => ({
         step_id: createStepId("input"),
@@ -219,4 +219,27 @@ function createNetworkIdleWait(): WaitStrategy {
 
 function isExtensionInjectedNode(element: Element): boolean {
   return Boolean(element.closest("[data-sans-recorder-ui='true']"));
+}
+
+function isSensitivePasswordInput(element: HTMLInputElement | HTMLTextAreaElement): boolean {
+  if (!(element instanceof HTMLInputElement)) return false;
+
+  /*
+   * 一些站点为了自定义显示/隐藏密码，会临时把密码输入框做成 text。
+   * 录制侧不能只依赖 type=password，否则可能把真实密码写入 JSON。
+   */
+  if (element.type === "password") return true;
+
+  const hints = [
+    element.autocomplete,
+    element.name,
+    element.id,
+    element.getAttribute("aria-label"),
+    element.getAttribute("placeholder"),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+  return /(password|passwd|passcode|pwd)/.test(hints);
 }

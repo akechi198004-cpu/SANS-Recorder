@@ -66,6 +66,7 @@ function isSidePanelCommand(message: SansRuntimeMessage): message is SidePanelCo
     message.type === "SANS_CLEAR" ||
     message.type === "SANS_PLAYBACK" ||
     message.type === "SANS_IMPORT" ||
-    message.type === "SANS_MARK_SCREENSHOT"
+    message.type === "SANS_MARK_SCREENSHOT" ||
+    message.type === "SANS_SET_STEP_WAIT"
   );
 }

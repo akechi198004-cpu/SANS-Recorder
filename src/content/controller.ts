@@ -108,11 +108,41 @@ export class ContentController {
         this.broadcastState();
         return this.state();
 
+      case "SANS_SET_STEP_WAIT":
+        this.script = replaceSteps(
+          this.script,
+          this.script.steps.map((step) => {
+            if (step.step_id !== command.stepId) return step;
+
+            if (command.waitMs === null) {
+              const { wait_strategy: _removed, ...rest } = step;
+              return rest;
+            }
+
+            if (command.waitMs <= 0) {
+              return {
+                ...step,
+                wait_strategy: { mode: "none" },
+              };
+            }
+
+            return {
+              ...step,
+              wait_strategy: {
+                mode: "timeout",
+                timeout: command.waitMs,
+              },
+            };
+          }),
+        );
+        this.broadcastState();
+        return this.state();
+
       case "SANS_PLAYBACK": {
         const script = command.script ? validateSansScript(command.script) : this.script;
         this.script = script;
         this.setMode("idle");
-        await this.playbackEngine.run(script);
+        await this.playbackEngine.run(script, command.env ?? {});
         return this.state();
       }
 
@@ -187,6 +217,7 @@ function isSidePanelCommand(message: SansRuntimeMessage): message is SidePanelCo
     message.type === "SANS_CLEAR" ||
     message.type === "SANS_PLAYBACK" ||
     message.type === "SANS_IMPORT" ||
-    message.type === "SANS_MARK_SCREENSHOT"
+    message.type === "SANS_MARK_SCREENSHOT" ||
+    message.type === "SANS_SET_STEP_WAIT"
   );
 }

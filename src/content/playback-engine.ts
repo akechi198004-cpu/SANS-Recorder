@@ -18,6 +18,8 @@ export type PlaybackProgress =
   | { status: "step:error"; step: SansStep; index: number; total: number; error: string }
   | { status: "finished"; total: number };
 
+type PlaybackEnv = Record<string, string>;
+
 /**
  * Playback Engine，负责把 SANS-JSON 步骤解释成当前页面上的真实动作。
  *
@@ -36,9 +38,10 @@ export class PlaybackEngine {
     private readonly onProgress: (progress: PlaybackProgress) => void,
   ) {}
 
-  async run(script: SansScript): Promise<void> {
+  async run(script: SansScript, env: PlaybackEnv = {}): Promise<void> {
     validateSansScript(script);
     this.stopped = false;
+    const defaultStepWaitMs = parseNonNegativeInteger(env.SANS_DEFAULT_STEP_WAIT_MS);
 
     const total = script.steps.length;
     this.onProgress({ status: "started", total });
@@ -52,13 +55,13 @@ export class PlaybackEngine {
       this.onProgress({ status: "step:start", step, index, total });
 
       try {
-        await this.executeStep(step, script);
+        await this.executeStep(step, script, env);
 
         if (step.assertion) {
           await this.assert(step.assertion);
         }
 
-        await this.wait(step.wait_strategy, script.config.default_timeout);
+        await this.wait(step.wait_strategy, script.config.default_timeout, defaultStepWaitMs);
         this.onProgress({ status: "step:done", step, index, total });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -77,7 +80,7 @@ export class PlaybackEngine {
     this.stopped = true;
   }
 
-  private async executeStep(step: SansStep, script: SansScript): Promise<void> {
+  private async executeStep(step: SansStep, script: SansScript, env: PlaybackEnv): Promise<void> {
     switch (step.action) {
       case "navigate": {
         const url = asString(step.params?.url);
@@ -111,7 +114,7 @@ export class PlaybackEngine {
         }
 
         await this.focusTarget(element);
-        const value = asString(step.params?.value) ?? "";
+        const value = resolveEnvPlaceholders(asString(step.params?.value) ?? "", env);
         const clearFirst = step.params?.clear_first !== false;
         setNativeInputValue(element, clearFirst ? value : `${element.value}${value}`);
         dispatchInputCommitEvents(element);
@@ -203,12 +206,19 @@ export class PlaybackEngine {
     }
   }
 
-  private async wait(strategy: WaitStrategy | undefined, defaultTimeout: number): Promise<void> {
+  private async wait(
+    strategy: WaitStrategy | undefined,
+    defaultTimeout: number,
+    defaultStepWaitMs: number,
+  ): Promise<void> {
     const waitStrategy = strategy ?? { mode: "none" as const };
     const timeout = waitStrategy.timeout ?? defaultTimeout;
 
     switch (waitStrategy.mode) {
       case "none":
+        if (defaultStepWaitMs > 0) {
+          await sleep(defaultStepWaitMs);
+        }
         return;
 
       case "timeout":
@@ -329,6 +339,25 @@ function asString(value: unknown): string | undefined {
 
 function asNumber(value: unknown): number | undefined {
   return typeof value === "number" ? value : undefined;
+}
+
+function resolveEnvPlaceholders(value: string, env: PlaybackEnv): string {
+  /*
+   * SANS-JSON.md 没有定义独立的 env 顶层字段，因此环境值不能写入导出 JSON。
+   * 回放时只在内存中替换 {{ENV_NAME}}，既保留脱敏导出，又能让 Dry-Run 使用真实值。
+   */
+  return value.replace(/\{\{([A-Z0-9_]+)\}\}/g, (matched, name: string) => {
+    return Object.prototype.hasOwnProperty.call(env, name) ? env[name] ?? "" : matched;
+  });
+}
+
+function parseNonNegativeInteger(value: string | undefined): number {
+  if (!value) return 0;
+
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+
+  return parsed;
 }
 
 function sleep(ms: number): Promise<void> {

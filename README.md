@@ -50,6 +50,9 @@ Side Panel 负责：
 
 - 所有导出 JSON 都会经过 `validateSansScript()`。
 - 密码输入框会自动脱敏为 `{{ENV_PWD}}`。
+- Side Panel 提供 `ENV_PWD` 环境参数输入框；该值只用于本地回放替换，不写入导出 JSON。
+- Side Panel 提供默认步骤间等待时间；该值只用于本地回放，不写入导出 JSON。
+- 每个步骤卡片可单独设置等待时间；单步设置会写入该步骤的 `wait_strategy.timeout` 并参与导出。
 - 每个动作会保存多个候选选择器，回放时按顺序容错查找。
 - 如果动作附近观察到网络请求，会自动追加：
 

@@ -20,6 +20,8 @@ const elements = {
   importBtn: byId("importBtn", HTMLButtonElement),
   caseNameInput: byId("caseNameInput", HTMLInputElement),
   caseDescriptionInput: byId("caseDescriptionInput", HTMLTextAreaElement),
+  envPwdInput: byId("envPwdInput", HTMLInputElement),
+  defaultWaitInput: byId("defaultWaitInput", HTMLInputElement),
   stepsList: byId("stepsList", HTMLOListElement),
   stepCount: byId("stepCount", HTMLElement),
   jsonBox: byId("jsonBox", HTMLTextAreaElement),
@@ -30,6 +32,8 @@ let currentState: RecorderState | null = null;
 void init();
 
 async function init(): Promise<void> {
+  elements.envPwdInput.value = localStorage.getItem("SANS_ENV_PWD") ?? "";
+  elements.defaultWaitInput.value = localStorage.getItem("SANS_DEFAULT_STEP_WAIT_MS") ?? "500";
   bindEvents();
   chrome.runtime.onMessage.addListener((message: SansRuntimeMessage) => {
     if (message.type === "SANS_STATE" || message.type === "SANS_STEP_RECORDED") {
@@ -60,7 +64,11 @@ function bindEvents(): void {
   elements.playBtn.addEventListener("click", async () => {
     await saveMetadataToJsonState();
     const script = currentState?.script;
-    await sendCommand({ type: "SANS_PLAYBACK", ...(script ? { script } : {}) });
+    await sendCommand({
+      type: "SANS_PLAYBACK",
+      ...(script ? { script } : {}),
+      env: collectPlaybackEnv(),
+    });
   });
 
   elements.clearBtn.addEventListener("click", async () => {
@@ -89,6 +97,18 @@ function bindEvents(): void {
 
   elements.caseDescriptionInput.addEventListener("change", () => {
     void saveMetadataToJsonState();
+  });
+
+  elements.envPwdInput.addEventListener("input", () => {
+    /*
+     * 环境参数只存在 Side Panel 本地，不写入 SANS-JSON。
+     * 这样导出的脚本仍然是脱敏的，回放时再临时注入真实值。
+     */
+    localStorage.setItem("SANS_ENV_PWD", elements.envPwdInput.value);
+  });
+
+  elements.defaultWaitInput.addEventListener("input", () => {
+    localStorage.setItem("SANS_DEFAULT_STEP_WAIT_MS", normalizeWaitInput(elements.defaultWaitInput.value));
   });
 }
 
@@ -170,7 +190,28 @@ function renderStepCard(step: SansStep, index: number, state: RecorderState): HT
     await refreshState();
   });
 
-  actions.append(screenshotButton);
+  const waitEditor = document.createElement("label");
+  waitEditor.className = "step-wait";
+  waitEditor.textContent = "等待";
+
+  const waitInput = document.createElement("input");
+  waitInput.type = "number";
+  waitInput.min = "0";
+  waitInput.step = "100";
+  waitInput.placeholder = "默认";
+  waitInput.value = step.wait_strategy?.mode === "timeout" ? String(step.wait_strategy.timeout ?? 0) : "";
+  waitInput.title = "留空使用默认步骤间等待；0 表示不等待；大于 0 会写入该步骤 wait_strategy.timeout。";
+  waitInput.addEventListener("change", async () => {
+    await sendCommand({
+      type: "SANS_SET_STEP_WAIT",
+      stepId: step.step_id,
+      waitMs: parseStepWaitInput(waitInput.value),
+    });
+    await refreshState();
+  });
+
+  waitEditor.append(waitInput);
+  actions.append(screenshotButton, waitEditor);
   item.append(title, meta, actions);
 
   return item;
@@ -178,17 +219,58 @@ function renderStepCard(step: SansStep, index: number, state: RecorderState): HT
 
 function createStepSummary(step: SansStep): string {
   const selector = step.selectors?.[0];
-  const wait = step.wait_strategy?.mode ?? "none";
+  const wait = formatWaitStrategy(step);
   const screenshot = step.options?.screenshot ? "，截图：true" : "";
   const assertion = step.assertion ? `，断言：${step.assertion.type}` : "";
 
   return `选择器：${selector ? `${selector.type}=${selector.value}` : "无"}，等待：${wait}${screenshot}${assertion}`;
 }
 
+function formatWaitStrategy(step: SansStep): string {
+  if (!step.wait_strategy) return "默认";
+
+  if (step.wait_strategy.mode === "timeout") {
+    return `timeout ${step.wait_strategy.timeout ?? 0}ms`;
+  }
+
+  if (step.wait_strategy.mode === "network_idle") {
+    return `network_idle ${step.wait_strategy.timeout ?? "默认"}ms`;
+  }
+
+  if (step.wait_strategy.mode === "element_visible") {
+    return `element_visible ${step.wait_strategy.timeout ?? "默认"}ms`;
+  }
+
+  return "none";
+}
+
 function renderPlaybackStatus(message: Extract<SansRuntimeMessage, { type: "SANS_PLAYBACK_PROGRESS" }>): void {
   if (message.status === "step:error") {
     setStatus(`步骤 ${message.stepId ?? ""} 失败：${message.error ?? ""}`);
   }
+}
+
+function collectPlaybackEnv(): Record<string, string> {
+  return {
+    ENV_PWD: elements.envPwdInput.value,
+    SANS_DEFAULT_STEP_WAIT_MS: normalizeWaitInput(elements.defaultWaitInput.value),
+  };
+}
+
+function parseStepWaitInput(value: string): number | null {
+  if (value.trim() === "") return null;
+
+  const waitMs = Number.parseInt(value, 10);
+  if (!Number.isFinite(waitMs) || waitMs < 0) return null;
+
+  return waitMs;
+}
+
+function normalizeWaitInput(value: string): string {
+  const waitMs = Number.parseInt(value, 10);
+  if (!Number.isFinite(waitMs) || waitMs < 0) return "0";
+
+  return String(waitMs);
 }
 
 async function saveMetadataToJsonState(): Promise<void> {
